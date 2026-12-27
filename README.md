@@ -3,9 +3,9 @@
 A modern LaTeX editor for GNOME, built on GTK 4, libadwaita and Blueprint,
 with a sharp PDF preview on HiDPI displays and a configurable snippet engine.
 
-[![SilkTex in 52 seconds: live preview, symbol search, snippets, editing together](assets/SilkTex.webp)](https://github.com/DERK0CHER/SilkTex/releases/download/v1.1.0/SilkTex.mp4)
+[![SilkTex in under a minute: live preview, symbol search, snippets, editing together](assets/SilkTex.webp)](https://github.com/DERK0CHER/SilkTex/releases/download/v1.1.0/SilkTex.mp4)
 
-<sub>Recorded from the real app; only the coloured highlights that show who typed what were added. Click for the full-quality video.</sub>
+<sub>Recorded from the real app. Click for the full-quality video.</sub>
 
 ![Screenshot](assets/screenshots/Silktex.png)
 
@@ -15,8 +15,8 @@ with a sharp PDF preview on HiDPI displays and a configurable snippet engine.
 - Live PDF preview via Poppler, with device-scale aware rendering for
   crisp output on HiDPI displays
 - **Real-time P2P collaboration** — share a session code to edit the same
-  document simultaneously with peers, and see everybody's cursor with their
-  name; no server required (powered by
+  document simultaneously with peers, see everybody's cursor with their name,
+  and what they wrote in their colour; no server required (powered by
   [iroh](https://github.com/n0-computer/iroh) QUIC/DERP + [Loro](https://loro.dev) CRDT)
 - Configurable snippet engine (two global modifier keys plus a letter) with
   `$1 $2 … $0` tab placeholders and `$FILENAME` / `$BASENAME` /
@@ -105,7 +105,13 @@ SilkTex supports serverless P2P document collaboration via a Rust sidecar
    document opens in a new tab.
 
 Everybody gets a colour: it marks their cursor in the text, their name above
-it, and their profile picture in the header bar and the popover.
+it, and their profile picture in the header bar and the popover. Text that
+others write is highlighted in their colour until you click **Accept** in the
+popover. The highlights are only on your screen; they are not saved, and
+accepting them changes nothing for the others.
+
+Everybody in a session needs the same protocol version: SilkTex 1.1.0 cannot
+join sessions of older versions, or the other way round.
 
 The session code contains the host's iroh endpoint address and a random
 per-session secret; no document content is embedded in it. Anyone who has
@@ -177,7 +183,7 @@ src/
   window-git.c         Git status / commit / pull / push dialogs
   cmdpalette.c         command palette (commands + LaTeX symbols)
   editor.c             GtkSourceView-based editor widget
-  editor-view.c        source view that draws the cursors of collaborators
+  editor-view.c        source view that shows cursors and text of collaborators
   compiler.c           pdflatex / bibtex / makeindex driver
   preview.c            Poppler-backed PDF preview (HiDPI aware)
   prefs.c              libadwaita preferences dialog

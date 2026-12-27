@@ -76,6 +76,7 @@
         <ul>
           <li>Collaborators are visible: a coloured cursor with the name above it, profile
               pictures in the header bar and a list of everybody in the session.</li>
+          <li>What others write is highlighted in their colour until you accept it.</li>
           <li>Typing at the same time no longer makes the documents drift apart, and joining a
               session opens a new tab instead of replacing your document.</li>
           <li>SilkTex asks before it closes unsaved documents or overwrites a file that was

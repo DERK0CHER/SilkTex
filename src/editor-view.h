@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bela Georg Barthelmes
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Source view that also shows the cursors of collaborators: a coloured caret
- * with the person's name above it.
+ * Source view that also shows collaborators: a coloured caret with the
+ * person's name above it, and what they wrote on a coloured background.
  */
 #pragma once
 
@@ -23,5 +23,11 @@ void silktex_editor_view_set_peer(SilktexEditorView *self, const char *peer_id, 
                                   const char *color, int offset);
 void silktex_editor_view_remove_peer(SilktexEditorView *self, const char *peer_id);
 void silktex_editor_view_remove_all_peers(SilktexEditorView *self);
+
+/* Gives text the colour of the person who wrote it, until the highlights are cleared. */
+void silktex_editor_view_highlight(SilktexEditorView *self, int offset, int length,
+                                   const char *color);
+gboolean silktex_editor_view_has_highlights(SilktexEditorView *self);
+void silktex_editor_view_clear_highlights(SilktexEditorView *self);
 
 G_END_DECLS

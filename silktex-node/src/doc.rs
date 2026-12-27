@@ -1,5 +1,5 @@
 use anyhow::Result;
-use loro::{ExportMode, Frontiers, LoroDoc};
+use loro::{event::Diff, ExportMode, Frontiers, LoroDoc, TextDelta};
 use std::collections::VecDeque;
 
 use crate::TextOp;
@@ -15,6 +15,8 @@ use crate::TextOp;
 pub struct RemoteOp {
     pub seq: u64,
     pub base_seq: u64,
+    /// `peer_id` of the person who made the change.
+    pub author: String,
     pub op: TextOp,
 }
 
@@ -27,8 +29,8 @@ pub struct Document {
     remote_seq: u64,
     /// Versions the editor's buffer can be at, oldest first: the last one it
     /// confirmed (advanced by its own ops since), then one per remote op still
-    /// on the way to it. Never empty.
-    editor_at: VecDeque<(u64, Frontiers)>,
+    /// on the way to it, with its author. Never empty.
+    editor_at: VecDeque<(u64, Frontiers, String)>,
 }
 
 impl Document {
@@ -37,7 +39,7 @@ impl Document {
             doc: LoroDoc::new(),
             local_seq: 0,
             remote_seq: 0,
-            editor_at: VecDeque::from([(0, Frontiers::default())]),
+            editor_at: VecDeque::from([(0, Frontiers::default(), String::new())]),
         }
     }
 
@@ -61,7 +63,8 @@ impl Document {
 
     /// The editor is about to show exactly the current document.
     fn editor_in_sync(&mut self) {
-        self.editor_at = VecDeque::from([(self.remote_seq, self.doc.oplog_frontiers())]);
+        self.editor_at =
+            VecDeque::from([(self.remote_seq, self.doc.oplog_frontiers(), String::new())]);
     }
 
     /// Apply an op of the editor, whose buffer had `seen` remote ops applied.
@@ -80,6 +83,9 @@ impl Document {
             return Ok((update, None));
         }
 
+        /* With several authors on the way at the same moment, the last one gets the credit. */
+        let author = self.editor_at.back().map(|e| e.2.clone()).unwrap_or_default();
+
         /* The offsets belong to an older version. Edit that version and let
          * the CRDT merge it. The editor ignores every remote op still on the
          * way (their base_seq is now too old), so replace them all with one. */
@@ -88,25 +94,63 @@ impl Document {
         self.doc.import(&update)?;
         self.editor_at.truncate(1);
         self.editor_at[0].1 = editor.oplog_frontiers();
-        let op = diff(&editor.get_text("t").to_string(), &self.get_content());
-        Ok((update, Some(self.remote_op(op))))
+        let op = self
+            .change(&editor.oplog_frontiers(), &self.doc.oplog_frontiers())
+            .unwrap_or_else(|| diff(&editor.get_text("t").to_string(), &self.get_content()));
+        Ok((update, Some(self.remote_op(op, author))))
     }
 
-    /// Apply a remote Loro update; return the op to replay in the editor.
-    pub fn apply_update(&mut self, data: &[u8]) -> Result<Option<RemoteOp>> {
+    /// Apply a remote Loro update by `author`; return the op to replay in the editor.
+    pub fn apply_update(&mut self, data: &[u8], author: &str) -> Result<Option<RemoteOp>> {
         let before = self.get_content();
+        let version = self.doc.oplog_frontiers();
         self.doc.import(data)?;
         let after = self.get_content();
         if before == after {
             return Ok(None);
         }
-        Ok(Some(self.remote_op(diff(&before, &after))))
+        let op = self
+            .change(&version, &self.doc.oplog_frontiers())
+            .unwrap_or_else(|| diff(&before, &after));
+        Ok(Some(self.remote_op(op, author.to_string())))
     }
 
-    fn remote_op(&mut self, op: TextOp) -> RemoteOp {
+    /// The change between two versions exactly as it was made, which comparing the
+    /// texts cannot tell: an "l" typed into "al|l" could be any of the three.
+    /// None if it touches more than one place.
+    fn change(&self, from: &Frontiers, to: &Frontiers) -> Option<TextOp> {
+        let batch = self.doc.diff(from, to).ok()?;
+        let Some(Diff::Text(parts)) = batch.iter().map(|(_, d)| d).next() else { return None };
+
+        let (mut retain, mut insert, mut delete) = (0, String::new(), 0);
+        let mut ended = false;
+        for part in parts {
+            match part {
+                TextDelta::Retain { retain: n, .. } if insert.is_empty() && delete == 0 => {
+                    retain += n;
+                }
+                TextDelta::Retain { .. } => ended = true,
+                _ if ended => return None,
+                TextDelta::Insert { insert: text, .. } => insert.push_str(text),
+                TextDelta::Delete { delete: n } => delete += n,
+            }
+        }
+        Some(text_op(retain, insert.chars(), delete))
+    }
+
+    /// `author` left; ops still on the way to the editor must not bring them back.
+    pub fn forget_author(&mut self, author: &str) {
+        for (_, _, a) in &mut self.editor_at {
+            if a == author {
+                a.clear();
+            }
+        }
+    }
+
+    fn remote_op(&mut self, op: TextOp, author: String) -> RemoteOp {
         self.remote_seq += 1;
-        self.editor_at.push_back((self.remote_seq, self.doc.oplog_frontiers()));
-        RemoteOp { seq: self.remote_seq, base_seq: self.local_seq, op }
+        self.editor_at.push_back((self.remote_seq, self.doc.oplog_frontiers(), author.clone()));
+        RemoteOp { seq: self.remote_seq, base_seq: self.local_seq, author, op }
     }
 
     pub fn apply_snapshot(&mut self, data: &[u8]) -> Result<()> {
@@ -166,16 +210,17 @@ fn diff(before: &str, after: &str) -> TextOp {
         .count();
 
     let del = bc.len() - prefix - suffix;
-    /* GTK text and C strings cannot hold NUL; keep the length, offsets count it. */
-    let ins: String = ac[prefix..ac.len() - suffix]
-        .iter()
-        .map(|&c| if c == '\0' { char::REPLACEMENT_CHARACTER } else { c })
-        .collect();
+    text_op(prefix, ac[prefix..ac.len() - suffix].iter().copied(), del)
+}
 
+fn text_op(retain: usize, insert: impl Iterator<Item = char>, delete: usize) -> TextOp {
+    /* GTK text and C strings cannot hold NUL; keep the length, offsets count it. */
+    let insert: String =
+        insert.map(|c| if c == '\0' { char::REPLACEMENT_CHARACTER } else { c }).collect();
     TextOp {
-        retain: prefix,
-        insert: if ins.is_empty() { None } else { Some(ins) },
-        delete: if del == 0 { None } else { Some(del) },
+        retain,
+        insert: if insert.is_empty() { None } else { Some(insert) },
+        delete: if delete == 0 { None } else { Some(delete) },
     }
 }
 
@@ -248,9 +293,46 @@ mod tests {
         // Both start empty; apply op to doc1, then propagate update to doc2.
         let op = TextOp { retain: 0, insert: Some("hello".into()), delete: None };
         let (update, _) = doc1.apply_op(&op, 0).unwrap();
-        let remote = doc2.apply_update(&update).unwrap().unwrap();
+        let remote = doc2.apply_update(&update, "peer").unwrap().unwrap();
         assert_eq!(doc2.get_content(), "hello");
         assert_eq!((remote.seq, remote.base_seq), (1, 0), "doc2 applied no local ops of its own");
+    }
+
+    /// The position is where the author typed, also next to an equal character.
+    #[test]
+    fn apply_update_keeps_position_among_equal_chars() {
+        let mut doc1 = Document::new();
+        let mut doc2 = Document::new();
+        doc1.set_content("é all").unwrap();
+        doc2.apply_snapshot(&doc1.export_snapshot()).unwrap();
+        let op = TextOp { retain: 3, insert: Some("l".into()), delete: None };
+        let (update, _) = doc1.apply_op(&op, 0).unwrap();
+        let remote = doc2.apply_update(&update, "peer").unwrap().unwrap();
+        assert_eq!((remote.op.retain, remote.op.insert.as_deref()), (3, Some("l")));
+        assert_eq!(remote.author, "peer");
+
+        let op = TextOp { retain: 4, insert: None, delete: Some(1) };
+        let (update, _) = doc1.apply_op(&op, 0).unwrap();
+        let remote = doc2.apply_update(&update, "peer").unwrap().unwrap();
+        assert_eq!((remote.op.retain, remote.op.delete), (4, Some(1)));
+        assert_eq!(doc2.get_content(), "é all");
+    }
+
+    /// Our own op overtakes a remote one: the replacement op still names its author.
+    #[test]
+    fn catch_up_names_the_author() {
+        let mut doc1 = Document::new();
+        let mut doc2 = Document::new();
+        doc1.set_content("ab").unwrap();
+        doc2.apply_snapshot(&doc1.export_snapshot()).unwrap();
+        let theirs = TextOp { retain: 2, insert: Some("X".into()), delete: None };
+        let (update, _) = doc1.apply_op(&theirs, 0).unwrap();
+        doc2.apply_update(&update, "peer").unwrap().unwrap();
+        let ours = TextOp { retain: 0, insert: Some("Y".into()), delete: None };
+        let catch_up = doc2.apply_op(&ours, 0).unwrap().1.unwrap();
+        assert_eq!(catch_up.author, "peer");
+        assert_eq!((catch_up.op.retain, catch_up.op.insert.as_deref()), (3, Some("X")));
+        assert_eq!(doc2.get_content(), "YabX");
     }
 
     #[test]
@@ -263,7 +345,7 @@ mod tests {
         let (update, _) = doc1
             .apply_op(&TextOp { retain: 0, insert: Some("X".into()), delete: None }, 0)
             .unwrap();
-        assert_eq!(doc2.apply_update(&update).unwrap().unwrap().base_seq, 2);
+        assert_eq!(doc2.apply_update(&update, "peer").unwrap().unwrap().base_seq, 2);
     }
 
     #[test]
@@ -275,7 +357,7 @@ mod tests {
         let (update, _) = peer
             .apply_op(&TextOp { retain: 0, insert: Some("hi".into()), delete: None }, 0)
             .unwrap();
-        assert_eq!(doc.apply_update(&update).unwrap().unwrap().base_seq, 1);
+        assert_eq!(doc.apply_update(&update, "peer").unwrap().unwrap().base_seq, 1);
     }
 
     // ---- Convergence with the editor -----------------------------------
@@ -325,14 +407,14 @@ mod tests {
 
         let x = TextOp { retain: 0, insert: Some("X".into()), delete: None };
         let (update, _) = host.apply_op(&x, 0).unwrap();
-        let in_flight = node.apply_update(&update).unwrap().unwrap();
+        let in_flight = node.apply_update(&update, "peer").unwrap().unwrap();
 
         let (op, seen) =
             ed.type_op(TextOp { retain: 3, insert: Some("Y".into()), delete: None });
         ed.on_remote(&in_flight);
         let (update, fix) = node.apply_op(&op, seen).unwrap();
         ed.on_remote(&fix.unwrap());
-        host.apply_update(&update).unwrap();
+        host.apply_update(&update, "peer").unwrap();
 
         assert_eq!(ed.text(), "XabcY");
         assert_eq!(node.get_content(), "XabcY");
@@ -403,7 +485,7 @@ mod tests {
                     _ => {
                         let from = next(N);
                         if let Some(update) = wire[from][i].pop_front() {
-                            to_editor[i].extend(nodes[i].apply_update(&update).unwrap());
+                            to_editor[i].extend(nodes[i].apply_update(&update, "peer").unwrap());
                         }
                     }
                 }

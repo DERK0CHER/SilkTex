@@ -39,6 +39,9 @@ gboolean silktex_collab_is_bound_editor (SilktexEditor *editor);
  * "Leave Session" toast button can hang up without driving the popover. */
 void silktex_collab_leave_session (void);
 
+/* Remove the colours from what others wrote in the visible document. */
+void silktex_collab_accept_changes (SilktexWindow *window);
+
 /* Operational transform: rewrite ONE remote op so that it still applies
  * correctly to a buffer that has already had ONE concurrent local op applied
  * — a local op the remote side had not seen when it computed its offsets.

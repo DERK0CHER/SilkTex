@@ -41,8 +41,8 @@ pub struct TextOp {
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event<'a> {
     SessionReady  { doc_id: &'a str, session_id: &'a str },
-    /* See doc::RemoteOp for seq and base_seq. */
-    RemoteOp      { doc_id: &'a str, seq: u64, base_seq: u64, #[serde(flatten)] op: TextOp },
+    /* See doc::RemoteOp for seq and base_seq; peer_id is the author. */
+    RemoteOp      { doc_id: &'a str, seq: u64, base_seq: u64, peer_id: String, #[serde(flatten)] op: TextOp },
     Snapshot      { doc_id: &'a str, content: String },
     PeerCount     { doc_id: &'a str, count: usize },
     RemoteCursor  { doc_id: &'a str, peer_id: String, offset: usize },
@@ -160,9 +160,9 @@ async fn main() -> Result<()> {
 /// Handle one event from the network. Returns false when the editor is gone.
 async fn on_net_event(session: &mut Session, event: NetEvent, out: &Out) -> bool {
     match event {
-        NetEvent::Op(update) => match session.doc.apply_update(&update) {
+        NetEvent::Op { author, update } => match session.doc.apply_update(&update, &author) {
             Ok(Some(r)) => emit(out, &Event::RemoteOp {
-                doc_id: &session.doc_id, seq: r.seq, base_seq: r.base_seq, op: r.op,
+                doc_id: &session.doc_id, seq: r.seq, base_seq: r.base_seq, peer_id: r.author, op: r.op,
             }),
             Ok(None) => true,
             Err(e) => {
@@ -199,7 +199,10 @@ async fn on_net_event(session: &mut Session, event: NetEvent, out: &Out) -> bool
                         text("name").chars().filter(|c| !c.is_control()).take(64).collect();
                     emit(out, &Event::PeerName { peer_id, name })
                 }
-                "left" => emit(out, &Event::PeerLeft { peer_id }),
+                "left" => {
+                    session.doc.forget_author(&peer_id);
+                    emit(out, &Event::PeerLeft { peer_id })
+                }
                 "joined" => {
                     session.broadcast_name().await;
                     true
@@ -263,7 +266,7 @@ async fn on_command(session: &mut Session, cmd: Command, out: &Out) -> bool {
                         net.broadcast_op(update).await;
                     }
                     catch_up.is_none_or(|r| emit(out, &Event::RemoteOp {
-                        doc_id: &session.doc_id, seq: r.seq, base_seq: r.base_seq, op: r.op,
+                        doc_id: &session.doc_id, seq: r.seq, base_seq: r.base_seq, peer_id: r.author, op: r.op,
                     }))
                 }
                 Err(e) => emit(out, &Event::Error { code: "internal", msg: e.to_string() }),
@@ -416,7 +419,7 @@ mod tests {
     #[test]
     fn event_remote_op_flattens_text_op() {
         let op = TextOp { retain: 3, insert: Some("hi".into()), delete: None };
-        let ev = Event::RemoteOp { doc_id: "d", seq: 4, base_seq: 7, op };
+        let ev = Event::RemoteOp { doc_id: "d", seq: 4, base_seq: 7, peer_id: "p".into(), op };
         let s = serde_json::to_string(&ev).unwrap();
         let val: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(val["event"], "remote_op");

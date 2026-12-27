@@ -124,7 +124,7 @@ main.c
                  configfile.c — Settings as an INI key file (~/.config/silktex/silktex.ini)
                  latex.c      — Insert-menu helpers (image, table, matrix, bibliography)
                  collab.c     — P2P collaboration glue; spawns and talks to silktex-node
-                 editor-view.c — GtkSourceView subclass used by the editor; draws the named cursors of collaborators
+                 editor-view.c — GtkSourceView subclass used by the editor; draws the named cursors of collaborators and highlights their text
 ```
 
 ### `silktex-node/` subproject (P2P collaboration)

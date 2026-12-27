@@ -909,6 +909,47 @@ static void test_editor_view_peer_cursor(void)
     g_log_set_always_fatal(fatal);
 }
 
+/* What others wrote is coloured until it is accepted; our own text never is. */
+static void test_editor_view_highlight(void)
+{
+    /* With a window on screen GDK sometimes warns about skipped frames on macOS. */
+    GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+    GtkSourceBuffer *source = gtk_source_buffer_new(NULL);
+    GtkTextBuffer *buffer = GTK_TEXT_BUFFER(source);
+    SilktexEditorView *ev = SILKTEX_EDITOR_VIEW(silktex_editor_view_new(source));
+    g_object_ref_sink(ev);
+    gtk_text_buffer_set_text(buffer, "äb theirs cd", -1);
+    g_assert_false(silktex_editor_view_has_highlights(ev));
+
+    silktex_editor_view_highlight(ev, 3, 6, "#d79921");
+    g_assert_true(silktex_editor_view_has_highlights(ev));
+
+    /* "the|irs": typing in the middle leaves a gap in the highlight. */
+    GtkTextIter iter;
+    gtk_text_buffer_get_iter_at_offset(buffer, &iter, 6);
+    gtk_text_buffer_insert(buffer, &iter, "üü", -1);
+    static const gboolean expected[] = {0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0};
+    for (guint i = 0; i < G_N_ELEMENTS(expected); i++) {
+        gtk_text_buffer_get_iter_at_offset(buffer, &iter, (int)i);
+        g_autoptr(GSList) tags = gtk_text_iter_get_tags(&iter);
+        g_assert_cmpint(g_slist_length(tags), ==, expected[i]);
+    }
+
+    /* A second person writes over it: one colour at a time. */
+    silktex_editor_view_highlight(ev, 3, 2, "#458588");
+    gtk_text_buffer_get_iter_at_offset(buffer, &iter, 3);
+    g_autoptr(GSList) tags = gtk_text_iter_get_tags(&iter);
+    g_assert_cmpint(g_slist_length(tags), ==, 1);
+
+    silktex_editor_view_clear_highlights(ev);
+    g_assert_false(silktex_editor_view_has_highlights(ev));
+
+    g_object_unref(ev);
+    g_object_unref(source);
+    g_log_set_always_fatal(fatal);
+}
+
 /* ── preview.c ───────────────────────────────────────────────────────────── */
 
 /* The next compile run writes into the file while the preview still shows it. */
@@ -968,6 +1009,7 @@ int main(int argc, char *argv[])
     g_test_add_func("/compiler/stop/endless_document", test_compiler_stop_endless_document);
     g_test_add_func("/compiler/stop/right_after_request", test_compiler_stop_right_after_request);
     g_test_add_func("/editor_view/peer_cursor", test_editor_view_peer_cursor);
+    g_test_add_func("/editor_view/highlight", test_editor_view_highlight);
     g_test_add_func("/preview/file_overwritten", test_preview_file_overwritten);
     g_test_add_func("/compiler/stop/wrapper_script", test_compiler_stop_wrapper_script);
     g_test_add_func("/compiler/force_replaces_endless_run",

@@ -1091,6 +1091,13 @@ static void action_fullscreen(GSimpleAction *a, GVariant *p, gpointer ud)
         gtk_window_fullscreen(GTK_WINDOW(self));
 }
 
+static void action_accept_changes(GSimpleAction *a, GVariant *p, gpointer ud)
+{
+    (void)a;
+    (void)p;
+    silktex_collab_accept_changes(SILKTEX_WINDOW(ud));
+}
+
 static void action_toggle_log(GSimpleAction *a, GVariant *p, gpointer ud)
 {
     (void)a;
@@ -1618,6 +1625,7 @@ static const GActionEntry win_actions[] = {
     {"toggle-preview", action_toggle_preview},
     {"toggle-sidebar", action_toggle_sidebar},
     {"toggle-log", action_toggle_log},
+    {"accept-changes", action_accept_changes},
     {"refresh-structure", action_refresh_structure},
     {"preferences", action_preferences},
     {"fullscreen", action_fullscreen},

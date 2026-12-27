@@ -64,6 +64,8 @@ static const CmdEntry CMD_ENTRIES[] = {
     {N_("Toggle Preview"),         "win.toggle-preview",   "F9",           NULL, NULL, NULL},
     {N_("Toggle Sidebar"),         "win.toggle-sidebar",   "F8",           NULL, NULL, NULL},
     {N_("Toggle Compile Log"),     "win.toggle-log",       NULL,           NULL, NULL, NULL},
+    {N_("Accept Changes by Others"), "win.accept-changes", NULL,           NULL, "collaboration",
+        N_("Remove the colours from what others wrote in this document")},
     {N_("Fullscreen"),             "win.fullscreen",       "F11",          NULL, NULL, NULL},
     {N_("Preferences"),            "win.preferences",      "Ctrl+,",       NULL, NULL, NULL},
     {N_("Keyboard Shortcuts"),     "win.shortcuts",        "Ctrl+?",       NULL, NULL,

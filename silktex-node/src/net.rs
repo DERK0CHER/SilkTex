@@ -17,10 +17,11 @@ use tokio::task::JoinHandle;
 /// Application-layer protocol identifier (negotiated via TLS ALPN).
 /// Bumped to /1 when the HELLO payload became the join secret: a /0 build and a
 /// /1 build now fail ALPN negotiation instead of half-connecting.
-const ALPN: &[u8] = b"silktex/collab/1";
+/// Bumped to /2 when ops from the host started to name their author.
+const ALPN: &[u8] = b"silktex/collab/2";
 
 const TAG_HELLO: u8 = 0x00; // join secret from joiner → host
-const TAG_OP:    u8 = 0x01; // Loro CRDT operation
+const TAG_OP:    u8 = 0x01; // Loro CRDT operation; host → joiner: see op_from()
 const TAG_SNAP:  u8 = 0x02; // full Loro snapshot
 const TAG_META:  u8 = 0x03; // JSON metadata: cursor position, display name
 
@@ -28,6 +29,8 @@ const MAX_TICKET_BYTES: usize = 8 * 1024;
 const MAX_WIRE_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_PEERS: usize = 8;
 const SECRET_LEN: usize = 32;
+/// Length of the endpoint ID in front of an op, see op_from().
+const AUTHOR_LEN: usize = 32;
 /// How long a new connection may take to present the join secret.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes queued for one peer before it is disconnected as too slow.
@@ -177,8 +180,8 @@ async fn read_msg_max(r: &mut (impl AsyncReadExt + Unpin), max: usize) -> Result
 /// What the network reports to the main loop.
 #[derive(Debug)]
 pub enum NetEvent {
-    /// Loro update from a peer.
-    Op(Vec<u8>),
+    /// Loro update and the `peer_id` of the person who made it.
+    Op { author: String, update: Vec<u8> },
     /// A peer joined and needs a snapshot of the document.
     SnapshotRequest,
     PeerCount(usize),
@@ -356,6 +359,12 @@ fn inject_peer_id(payload: &[u8], peer_id: &str) -> Vec<u8> {
     serde_json::to_vec(&val).unwrap_or_else(|_| payload.to_vec())
 }
 
+/// What joiners receive as TAG_OP: the author's endpoint ID, then the update.
+/// All ops reach them through the host, so the connection does not tell.
+fn op_from(author: &EndpointId, update: &[u8]) -> Vec<u8> {
+    [author.as_bytes(), update].concat()
+}
+
 /* ------------------------------------------------------------------ */
 /* Host                                                                 */
 /* ------------------------------------------------------------------ */
@@ -367,13 +376,14 @@ async fn host_run(
     events: mpsc::Sender<NetEvent>,
     mut cmd_rx: mpsc::Receiver<NetCmd>,
 ) {
+    let me = endpoint.id();
     loop {
         tokio::select! {
             // Outgoing: broadcast op/snapshot/meta from local user to all peers.
             cmd_opt = cmd_rx.recv() => {
                 let Some(cmd) = cmd_opt else { break };
                 match cmd {
-                    NetCmd::Op(d)       => send_to_peers(&peers, None, TAG_OP,   &d),
+                    NetCmd::Op(d)       => send_to_peers(&peers, None, TAG_OP,   &op_from(&me, &d)),
                     NetCmd::Snapshot(d) => send_to_peers(&peers, None, TAG_SNAP, &d),
                     NetCmd::Meta(d)     => send_to_peers(&peers, None, TAG_META, &d),
                     NetCmd::Shutdown    => break,
@@ -503,11 +513,13 @@ async fn host_handle_peer(
     // (star topology).
     let reader = async {
         loop {
-            let (tag, payload) = read_msg(&mut recv).await?;
+            // Leave room for the author, so that every op can be relayed.
+            let (tag, payload) = read_msg_max(&mut recv, MAX_WIRE_PAYLOAD - AUTHOR_LEN).await?;
             match tag {
                 TAG_OP => {
-                    let _ = events.send(NetEvent::Op(payload.clone())).await;
-                    send_to_peers(peers, Some(my_peer_id), TAG_OP, &payload);
+                    send_to_peers(peers, Some(my_peer_id), TAG_OP, &op_from(&my_peer_id, &payload));
+                    let op = NetEvent::Op { author: peer_id_str.clone(), update: payload };
+                    let _ = events.send(op).await;
                 }
                 TAG_META => {
                     // Inject the source peer's ID into the JSON before forwarding.
@@ -621,7 +633,13 @@ async fn joiner_talk(
                     }
                     continue;
                 }
-                TAG_OP => NetEvent::Op(payload),
+                TAG_OP => {
+                    let Some((author, update)) = payload.split_first_chunk::<AUTHOR_LEN>() else {
+                        anyhow::bail!("op without an author");
+                    };
+                    let author = EndpointId::from_bytes(author)?.to_string();
+                    NetEvent::Op { author, update: update.to_vec() }
+                }
                 // Peer_id is already injected by the host relay.
                 TAG_META => NetEvent::Meta(payload),
                 _ => continue,
@@ -923,15 +941,18 @@ mod tests {
         wait_for(&mut a_rx, |e| is_meta(e, "joined")).await;
 
         a.broadcast_op(b"from a".to_vec()).await;
-        wait_for(&mut host_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from a")).await;
-        wait_for(&mut b_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from a")).await;
+        let is_op = |e: &NetEvent, by: &Network, text: &[u8]| {
+            matches!(e, NetEvent::Op { author, update } if *author == by.local_peer_id && update == text)
+        };
+        wait_for(&mut host_rx, |e| is_op(e, &a, b"from a")).await;
+        wait_for(&mut b_rx, |e| is_op(e, &a, b"from a")).await;
         host.broadcast_op(b"from host".to_vec()).await;
-        wait_for(&mut a_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from host")).await;
+        wait_for(&mut a_rx, |e| is_op(e, &host, b"from host")).await;
 
         // B leaves right after typing: the edit still arrives, and everyone hears about it.
         b.broadcast_op(b"last words".to_vec()).await;
         b.shutdown().await;
-        wait_for(&mut host_rx, |e| matches!(e, NetEvent::Op(d) if d == b"last words")).await;
+        wait_for(&mut host_rx, |e| matches!(e, NetEvent::Op { update: d, .. } if d == b"last words")).await;
         wait_for(&mut a_rx, |e| is_meta(e, "left")).await;
         wait_for(&mut host_rx, |e| is_meta(e, "left")).await;
         wait_for(&mut host_rx, |e| matches!(e, NetEvent::PeerCount(1))).await;
@@ -950,8 +971,8 @@ mod tests {
             host.broadcast_op(i.to_be_bytes().to_vec()).await;
         }
         for i in 0..3000u32 {
-            let event = wait_for(&mut a_rx, |e| matches!(e, NetEvent::Op(_))).await;
-            assert!(matches!(event, NetEvent::Op(d) if d == i.to_be_bytes()), "op {i} missing");
+            let event = wait_for(&mut a_rx, |e| matches!(e, NetEvent::Op { .. })).await;
+            assert!(matches!(event, NetEvent::Op { update: d, .. } if d == i.to_be_bytes()), "op {i} missing");
         }
     }
 
@@ -1015,7 +1036,7 @@ mod tests {
         input.write_all(&[0, 3, b'a', b'b', b'c']).await.unwrap();
 
         let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await.unwrap();
-        assert!(matches!(event, Some(NetEvent::Op(d)) if d == b"abc"));
+        assert!(matches!(event, Some(NetEvent::Op { update: d, .. }) if d == b"abc"));
     }
 
     /// A peer that stops reading is disconnected instead of silently losing ops.

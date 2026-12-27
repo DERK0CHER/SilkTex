@@ -11,6 +11,7 @@
 #define LABEL_RADIUS     4
 #define LABEL_MAX_WIDTH  160
 #define LABEL_FONT_SCALE 0.8
+#define HIGHLIGHT_ALPHA  0.35
 
 typedef struct {
     GtkTextMark *mark; /* NULL until the position is known */
@@ -20,22 +21,23 @@ typedef struct {
 
 struct _SilktexEditorView {
     GtkSourceView parent_instance;
-    GHashTable *peers; /* peer id → Peer* */
+    GHashTable *peers;      /* peer id → Peer* */
+    GHashTable *highlights; /* colour → GtkTextTag* */
 };
 
-G_DEFINE_FINAL_TYPE (SilktexEditorView, silktex_editor_view, GTK_SOURCE_TYPE_VIEW)
+G_DEFINE_FINAL_TYPE(SilktexEditorView, silktex_editor_view, GTK_SOURCE_TYPE_VIEW)
 
-    static void peer_free(gpointer data)
-    {
-        Peer *peer = data;
-        if (peer->mark) {
-            if (!gtk_text_mark_get_deleted(peer->mark))
-                gtk_text_buffer_delete_mark(gtk_text_mark_get_buffer(peer->mark), peer->mark);
-            g_object_unref(peer->mark);
-        }
-        g_free(peer->name);
-        g_free(peer);
+static void peer_free(gpointer data)
+{
+    Peer *peer = data;
+    if (peer->mark) {
+        if (!gtk_text_mark_get_deleted(peer->mark))
+            gtk_text_buffer_delete_mark(gtk_text_mark_get_buffer(peer->mark), peer->mark);
+        g_object_unref(peer->mark);
     }
+    g_free(peer->name);
+    g_free(peer);
+}
 
 static void append_rounded(GtkSnapshot *snapshot, const GdkRGBA *color, float x, float y, float w,
                            float h, float radius)
@@ -133,6 +135,7 @@ static void silktex_editor_view_dispose(GObject *object)
 static void silktex_editor_view_finalize(GObject *object)
 {
     g_hash_table_unref(SILKTEX_EDITOR_VIEW(object)->peers);
+    g_hash_table_unref(SILKTEX_EDITOR_VIEW(object)->highlights);
     G_OBJECT_CLASS(silktex_editor_view_parent_class)->finalize(object);
 }
 
@@ -146,11 +149,34 @@ static void silktex_editor_view_class_init(SilktexEditorViewClass *klass)
 static void silktex_editor_view_init(SilktexEditorView *self)
 {
     self->peers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, peer_free);
+    self->highlights = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+}
+
+static void remove_highlights(SilktexEditorView *self, const GtkTextIter *start,
+                              const GtkTextIter *end)
+{
+    GHashTableIter it;
+    gpointer tag;
+    g_hash_table_iter_init(&it, self->highlights);
+    while (g_hash_table_iter_next(&it, NULL, &tag))
+        gtk_text_buffer_remove_tag(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self)), tag, start, end);
+}
+
+/* Text typed into a highlighted passage would take on its colour. */
+static void on_text_inserted(GtkTextBuffer *buffer, const GtkTextIter *end, const char *text,
+                             int len, SilktexEditorView *self)
+{
+    GtkTextIter start = *end;
+    gtk_text_iter_backward_chars(&start, (int)g_utf8_strlen(text, len));
+    remove_highlights(self, &start, end);
 }
 
 GtkWidget *silktex_editor_view_new(GtkSourceBuffer *buffer)
 {
-    return g_object_new(SILKTEX_TYPE_EDITOR_VIEW, "buffer", buffer, NULL);
+    GtkWidget *self = g_object_new(SILKTEX_TYPE_EDITOR_VIEW, "buffer", buffer, NULL);
+    g_signal_connect_object(buffer, "insert-text", G_CALLBACK(on_text_inserted), self,
+                            G_CONNECT_AFTER);
+    return self;
 }
 
 void silktex_editor_view_set_peer(SilktexEditorView *self, const char *peer_id, const char *name,
@@ -192,4 +218,52 @@ void silktex_editor_view_remove_all_peers(SilktexEditorView *self)
     g_return_if_fail(SILKTEX_IS_EDITOR_VIEW(self));
     g_hash_table_remove_all(self->peers);
     gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void silktex_editor_view_highlight(SilktexEditorView *self, int offset, int length,
+                                   const char *color)
+{
+    g_return_if_fail(SILKTEX_IS_EDITOR_VIEW(self));
+    g_return_if_fail(color != NULL);
+
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(self));
+    GtkTextTag *tag = g_hash_table_lookup(self->highlights, color);
+    if (!tag) {
+        GdkRGBA rgba;
+        if (!gdk_rgba_parse(&rgba, color)) return;
+        rgba.alpha = HIGHLIGHT_ALPHA;
+        tag = gtk_text_buffer_create_tag(buffer, NULL, "background-rgba", &rgba, NULL);
+        g_hash_table_insert(self->highlights, g_strdup(color), g_object_ref(tag));
+    }
+
+    GtkTextIter start, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &start, offset);
+    gtk_text_buffer_get_iter_at_offset(buffer, &end, offset + length);
+    remove_highlights(self, &start, &end);
+    gtk_text_buffer_apply_tag(buffer, tag, &start, &end);
+}
+
+gboolean silktex_editor_view_has_highlights(SilktexEditorView *self)
+{
+    g_return_val_if_fail(SILKTEX_IS_EDITOR_VIEW(self), FALSE);
+
+    GHashTableIter it;
+    gpointer tag;
+    g_hash_table_iter_init(&it, self->highlights);
+    while (g_hash_table_iter_next(&it, NULL, &tag)) {
+        GtkTextIter iter;
+        gtk_text_buffer_get_start_iter(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self)), &iter);
+        if (gtk_text_iter_has_tag(&iter, tag) || gtk_text_iter_forward_to_tag_toggle(&iter, tag))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+void silktex_editor_view_clear_highlights(SilktexEditorView *self)
+{
+    g_return_if_fail(SILKTEX_IS_EDITOR_VIEW(self));
+
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self)), &start, &end);
+    remove_highlights(self, &start, &end);
 }

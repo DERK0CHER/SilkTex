@@ -18,7 +18,7 @@
  *
  *   node → C
  *     {"event":"session_ready","doc_id":"...","session_id":"<id>"}
- *     {"event":"remote_op","doc_id":"...","seq":<n>,"base_seq":<n>,
+ *     {"event":"remote_op","doc_id":"...","seq":<n>,"base_seq":<n>,"peer_id":"<author>",
  *      "retain":<n>,"delete":<n>,"insert":"<s>"}
  *     {"event":"snapshot","doc_id":"...","content":"<tex>"}
  *     {"event":"peer_count","doc_id":"...","count":<n>}
@@ -120,6 +120,7 @@ typedef struct {
     GHashTable       *peers;           /* peer_id → PeerState*              */
     int               next_number;     /* for the next new peer             */
     guint             cursor_debounce; /* GSource ID for cursor broadcast   */
+    int               op_end;          /* where our last op ended, or -1    */
 
     guint64           local_seq;       /* ops sent so far this session      */
     guint64           remote_seq;      /* seq of the last remote op applied */
@@ -139,6 +140,7 @@ typedef struct {
     GtkSpinner  *status_spinner;
     GtkBox      *people;               /* a row for everybody else          */
     GtkWidget   *people_scroller;
+    GtkWidget   *accept_row;           /* shown while there are highlights  */
     GtkRevealer *id_revealer;
     GtkEntry    *session_id_entry;
     GtkRevealer *join_revealer;
@@ -418,7 +420,8 @@ static void schedule_cursor(void)
 /* Applying remote ops to the local buffer                             */
 /* ------------------------------------------------------------------ */
 
-static void apply_remote_op(int retain, const char *insert, int delete_count)
+/* author: may be NULL */
+static void apply_remote_op(PeerState *author, int retain, const char *insert, int delete_count)
 {
     if (!C.editor || retain < 0) return;
 
@@ -447,6 +450,16 @@ static void apply_remote_op(int retain, const char *insert, int delete_count)
 
     gtk_text_buffer_end_irreversible_action(buf);
     C.applying = FALSE;
+    C.op_end = -1;
+
+    if (!author) return;
+    int length = insert ? (int)g_utf8_strlen(insert, -1) : 0;
+    if (length > 0) {
+        silktex_editor_view_highlight(SILKTEX_EDITOR_VIEW(silktex_editor_get_view(C.editor)),
+                                      retain, length, PEER_COLORS[author->color_idx]);
+        if (C.accept_row) gtk_widget_set_visible(C.accept_row, TRUE);
+    }
+    update_peer_cursor(author, retain + length);
 }
 
 /* ------------------------------------------------------------------ */
@@ -538,7 +551,10 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
 
         /* See "Convergence" at the top of this file. */
         if (collab_mirroring() && base == (gint64)C.local_seq) {
-            apply_remote_op(retain, ins, del);
+            const char *author = json_object_has_member(obj, "peer_id")
+                                     ? json_object_get_string_member(obj, "peer_id") : NULL;
+            apply_remote_op(author && *author ? get_or_create_peer(author) : NULL,
+                            retain, ins, del);
             C.remote_seq = (guint64)seq;
         }
 
@@ -664,6 +680,7 @@ static void on_insert_text(GtkTextBuffer *buf, GtkTextIter *loc, const char *tex
     int retain = gtk_text_iter_get_offset(loc);
     g_autofree char *safe = g_strndup(text, (gsize)byte_len);
     collab_send_op(retain, safe, 0);
+    C.op_end = retain + (int)g_utf8_strlen(safe, -1);
 }
 
 static void on_delete_range(GtkTextBuffer *buf, GtkTextIter *start, GtkTextIter *end,
@@ -674,12 +691,20 @@ static void on_delete_range(GtkTextBuffer *buf, GtkTextIter *start, GtkTextIter 
     int s   = gtk_text_iter_get_offset(start);
     int del = gtk_text_iter_get_offset(end) - s;
     if (del > 0) collab_send_op(s, NULL, del);
+    C.op_end = s;
 }
 
 static void on_cursor_position_changed(GtkTextBuffer *buf, GParamSpec *pspec, gpointer ud)
 {
-    (void)buf; (void)pspec; (void)ud;
+    (void)pspec; (void)ud;
     if (!C.in_session || C.applying) return;
+
+    /* While we type, the others see our cursor move along with the text. Sending its
+     * position too would only pull it back when they type at the same time. */
+    int offset;
+    g_object_get(buf, "cursor-position", &offset, NULL);
+    if (offset == C.op_end) return;
+    C.op_end = -1;
     schedule_cursor();
 }
 
@@ -766,6 +791,7 @@ static void do_create_session(void)
     C.peer_count      = 0;
     C.local_seq       = 0;
     C.remote_seq      = 0;
+    C.op_end          = -1;
     clear_all_peer_cursors();
     collab_update_ui();
 
@@ -800,6 +826,7 @@ static void do_join_session(const char *session_id)
     C.peer_count      = 0;
     C.local_seq       = 0;
     C.remote_seq      = 0;
+    C.op_end          = -1;
     clear_all_peer_cursors();
     collab_update_ui();
 
@@ -846,6 +873,7 @@ static void do_leave_session(void)
 
     C.local_seq       = 0;
     C.remote_seq      = 0;
+    C.op_end          = -1;
     clear_all_peer_cursors();
 
     C.in_session      = FALSE;
@@ -930,6 +958,11 @@ static void collab_update_ui(void)
     collab_update_tab_indicator(collab_mirroring());
 
     if (!C.icon_stack) return;
+
+    SilktexEditor *editor = C.window ? silktex_window_get_active_editor(C.window) : NULL;
+    gtk_widget_set_visible(C.accept_row,
+                           editor && silktex_editor_view_has_highlights(
+                                         SILKTEX_EDITOR_VIEW(silktex_editor_get_view(editor))));
 
     gboolean busy    = C.in_session || C.session_pending;
     int      n_peers = collab_update_people();
@@ -1177,6 +1210,21 @@ void silktex_collab_setup_window(SilktexWindow *self)
     C.people_scroller = people_scroller;
     gtk_box_append(GTK_BOX(popover_box), people_scroller);
 
+    GtkWidget *accept_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(accept_row, 12);
+    gtk_widget_set_margin_end(accept_row, 12);
+    gtk_widget_set_margin_bottom(accept_row, 12);
+    GtkWidget *accept_hint = make_hint(_("What others wrote is highlighted until you accept it."));
+    gtk_widget_set_hexpand(accept_hint, TRUE);
+    GtkWidget *accept_btn = gtk_button_new_with_label(_("Accept"));
+    gtk_widget_set_valign(accept_btn, GTK_ALIGN_CENTER);
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(accept_btn), "win.accept-changes");
+    gtk_box_append(GTK_BOX(accept_row), accept_hint);
+    gtk_box_append(GTK_BOX(accept_row), accept_btn);
+    gtk_widget_set_visible(accept_row, FALSE);
+    C.accept_row = accept_row;
+    gtk_box_append(GTK_BOX(popover_box), accept_row);
+
     gtk_box_append(GTK_BOX(popover_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
     /* ── Session ID row (shown during a session) ── */
@@ -1365,6 +1413,14 @@ gboolean silktex_collab_is_bound_editor(SilktexEditor *editor)
     return editor != NULL && C.editor == editor && collab_mirroring();
 }
 
+void silktex_collab_accept_changes(SilktexWindow *window)
+{
+    SilktexEditor *editor = silktex_window_get_active_editor(window);
+    if (!editor) return;
+    silktex_editor_view_clear_highlights(SILKTEX_EDITOR_VIEW(silktex_editor_get_view(editor)));
+    collab_update_ui();
+}
+
 void silktex_collab_leave_session(void)
 {
     if (C.in_session || C.session_pending) do_leave_session();
@@ -1383,7 +1439,11 @@ void silktex_collab_shutdown(void)
      * can't reach collab_update_ui with dangling pointers. */
     C.icon_stack       = NULL;
     C.btn_spinner      = NULL;
+    C.avatars          = NULL;
     C.peers_badge      = NULL;
+    C.people           = NULL;
+    C.people_scroller  = NULL;
+    C.accept_row       = NULL;
     C.name_entry       = NULL;
     C.status_label     = NULL;
     C.status_spinner   = NULL;
