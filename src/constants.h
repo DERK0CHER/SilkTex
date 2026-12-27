@@ -11,7 +11,7 @@
 
 #define C_PACKAGE         "silktex"
 #define C_PACKAGE_NAME    "SilkTex"
-#define C_PACKAGE_VERSION "1.0.3"
+#define C_PACKAGE_VERSION "1.1.0"
 
 #define C_SILKTEX_CONFDIR g_build_path(G_DIR_SEPARATOR_S, g_get_user_config_dir(), "silktex", NULL)
 

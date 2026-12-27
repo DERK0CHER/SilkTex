@@ -60,15 +60,36 @@
   <screenshots>
     <screenshot type="default">
       <caption>Editor with live PDF preview</caption>
-      <image>https://raw.githubusercontent.com/DERK0CHER/SilkTex/assets/screenshots/editor.png</image>
+      <image>https://raw.githubusercontent.com/DERK0CHER/SilkTex/master/assets/screenshots/editor.png</image>
     </screenshot>
     <screenshot>
       <caption>Document outline and snippet editor</caption>
-      <image>https://raw.githubusercontent.com/DERK0CHER/SilkTex/assets/screenshots/outline.png</image>
+      <image>https://raw.githubusercontent.com/DERK0CHER/SilkTex/master/assets/screenshots/outline.png</image>
     </screenshot>
   </screenshots>
 
   <releases>
+    <release version="1.1.0" date="2026-12-27">
+      <description>
+        <p>Editing together works reliably and is easier to follow, and many ways to lose text
+           or see an outdated PDF are gone.</p>
+        <ul>
+          <li>Collaborators are visible: a coloured cursor with the name above it, profile
+              pictures in the header bar and a list of everybody in the session.</li>
+          <li>Typing at the same time no longer makes the documents drift apart, and joining a
+              session opens a new tab instead of replacing your document.</li>
+          <li>SilkTex asks before it closes unsaved documents or overwrites a file that was
+              changed by another program.</li>
+          <li>Compile starts right away, also while an earlier run hangs; bibliographies,
+              indexes and \include in subfolders work.</li>
+          <li>The preview keeps its place when zooming and jumps to the right spot from the
+              editor.</li>
+          <li>Search starts at the cursor, wraps around and handles umlauts.</li>
+          <li>Snippets are saved as you edit them, and damaged settings files are kept as a
+              backup instead of being overwritten.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.3" date="2026-04-26">
       <description>
         <p>Flatpak readiness release.</p>
