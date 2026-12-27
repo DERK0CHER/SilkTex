@@ -2,6 +2,11 @@
 
 A modern LaTeX editor for GNOME, built on GTK 4, libadwaita and Blueprint,
 with a sharp PDF preview on HiDPI displays and a configurable snippet engine.
+
+[![SilkTex in 52 seconds: live preview, symbol search, snippets, editing together](assets/SilkTex.webp)](https://github.com/DERK0CHER/SilkTex/releases/download/v1.1.0/SilkTex.mp4)
+
+<sub>Recorded from the real app; only the coloured highlights that show who typed what were added. Click for the full-quality video.</sub>
+
 ![Screenshot](assets/screenshots/Silktex.png)
 
 ## Features
@@ -10,15 +15,18 @@ with a sharp PDF preview on HiDPI displays and a configurable snippet engine.
 - Live PDF preview via Poppler, with device-scale aware rendering for
   crisp output on HiDPI displays
 - **Real-time P2P collaboration** — share a session code to edit the same
-  document simultaneously with peers; no server required (powered by
+  document simultaneously with peers, and see everybody's cursor with their
+  name; no server required (powered by
   [iroh](https://github.com/n0-computer/iroh) QUIC/DERP + [Loro](https://loro.dev) CRDT)
 - Configurable snippet engine (two global modifier keys plus a letter) with
   `$1 $2 … $0` tab placeholders and `$FILENAME` / `$BASENAME` /
   `$SELECTED_TEXT` macros
 - Document outline, search bar, SyncTeX forward/inverse sync
 - BibTeX, `makeindex`, build-file cleanup, document statistics
-- Preferences dialog with editor font, spell-check toggle, snippet editor
-  and global shortcut keys
+- Git integration for the current document's repository (status, stage,
+  commit, pull, push)
+- Preferences dialog with editor font, compiler options, snippet editor and
+  snippet modifier keys
 
 ## Quick start — Nix development shell (recommended)
 
@@ -93,10 +101,15 @@ SilkTex supports serverless P2P document collaboration via a Rust sidecar
 
 **To join a session:**
 1. Open the collaboration popover.
-2. Paste the session code into the entry field and click **Join**.
+2. Paste the session code into the entry field and click **Join**. The shared
+   document opens in a new tab.
 
-The session code encodes only the host's iroh endpoint address; no
-document content is embedded in it. The sidecar binary (`silktex-node`)
+Everybody gets a colour: it marks their cursor in the text, their name above
+it, and their profile picture in the header bar and the popover.
+
+The session code contains the host's iroh endpoint address and a random
+per-session secret; no document content is embedded in it. Anyone who has
+the code can join the session, so treat it like a password. The sidecar binary (`silktex-node`)
 is built automatically as part of the normal build when `cargo` is
 available, and is placed next to the `silktex` binary.
 
@@ -160,16 +173,22 @@ silktex-node/          Rust P2P sidecar (Loro CRDT + iroh networking)
 src/
   application.c        GApplication subclass (startup / activate / open)
   window.c             main window, actions, tabs, accelerators
+  window-primary-menu.c  main menu, theme switcher, Open Recent
+  window-git.c         Git status / commit / pull / push dialogs
+  cmdpalette.c         command palette (commands + LaTeX symbols)
   editor.c             GtkSourceView-based editor widget
+  editor-view.c        source view that draws the cursors of collaborators
   compiler.c           pdflatex / bibtex / makeindex driver
   preview.c            Poppler-backed PDF preview (HiDPI aware)
   prefs.c              libadwaita preferences dialog
+  configfile.c         INI settings file (~/.config/silktex/silktex.ini)
   collab.c             P2P collaboration bridge (spawns silktex-node)
   snippets.c           snippet engine (modifiers + placeholders)
   structure.c          document outline
   searchbar.c          find / replace
   synctex.c            forward / inverse sync via the synctex CLI
   latex.c              Insert → {Image, Table, Matrix, Bibliography}
+  git.c                wrapper around the git command line
 flake.nix              pinned dev shell + runtime env (includes cargo/rustc)
 run.sh                 build + launch wrapper around `nix develop`
 meson.build            top-level meson project
@@ -178,11 +197,9 @@ meson.build            top-level meson project
 ## Development conventions
 
 - C code is formatted by `clang-format` (see `.clang-format`).
-- JSON / Markdown is formatted by `biome` (see `biome.jsonc`). To reformat
-  everything:
+  To reformat everything:
   ```bash
   clang-format -i src/*.c src/*.h
-  nix shell nixpkgs#biome --command biome format --write .
   ```
 - `meson.build` targets `meson >= 0.62`, `c_std = gnu11`,
   `warning_level = 2`. GObject-idiomatic warnings (short-form

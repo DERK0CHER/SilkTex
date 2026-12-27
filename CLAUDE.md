@@ -116,11 +116,15 @@ main.c
                  synctex.c    — Forward (editor→PDF) and inverse (PDF→editor) sync
                  structure.c  — Document outline tree view
                  searchbar.c  — Find/replace
-                 prefs.c      — Preferences dialog (font, spell-check, snippets, keybindings)
-                 configfile.c — JSON config persistence
-                 git.c        — Git integration (status, commit, clone)
+                 cmdpalette.c — Command palette (commands and LaTeX symbols)
+                 window-primary-menu.c — Main menu, theme switcher, Open Recent
+                 window-git.c — Git dialogs; git.c wraps the git CLI (status, stage, commit, pull, push)
+                 style-schemes.c — Registers the bundled GtkSourceView styles from data/styles/
+                 prefs.c      — Preferences dialog (font, compiler, snippets, snippet modifier keys)
+                 configfile.c — Settings as an INI key file (~/.config/silktex/silktex.ini)
                  latex.c      — Insert-menu helpers (image, table, matrix, bibliography)
                  collab.c     — P2P collaboration glue; spawns and talks to silktex-node
+                 editor-view.c — GtkSourceView subclass used by the editor; draws the named cursors of collaborators
 ```
 
 ### `silktex-node/` subproject (P2P collaboration)
@@ -138,7 +142,9 @@ Layout: `silktex-node/src/main.rs` (entry), `net.rs` (iroh transport), `doc.rs` 
 
 **UI definitions** live in `data/ui/` as Blueprint (`.blp`) files, compiled to GResource at build time via `data/silktex.gresource.xml`.
 
-**Snippets** are JSON files in `data/snippets/` and are loaded at startup by `snippets.c`.
+**Snippets** live in the user's `~/.config/silktex/snippets.json`, which `snippets.c` creates from `data/snippets/snippets.json` on first start.
+
+**Tests:** `tests/test_pure.c` (no display needed) and `tests/test_widgets.c` (needs a display, skipped otherwise); run both with `ninja -C build-gtk4 test`. Rust tests: `cargo test` in `silktex-node/`.
 
 ## Key Files
 
