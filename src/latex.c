@@ -87,13 +87,16 @@ char *silktex_latex_generate_image(const char *path, const char *caption, const 
     for (char *p = scale_str; *p; p++)
         if (*p == ',') *p = '.';
 
+    /* Several empty labels would be reported as "multiply defined". */
+    g_autofree char *label_line =
+        label && *label ? g_strdup_printf("\\label{%s}\n", label) : g_strdup("");
     return g_strdup_printf("\\begin{figure}[htp]\n"
                            "\\centering\n"
                            "\\includegraphics[scale=%s]{%s}\n"
                            "\\caption{%s}\n"
-                           "\\label{%s}\n"
+                           "%s"
                            "\\end{figure}\n",
-                           scale_str, path ? path : "", caption ? caption : "", label ? label : "");
+                           scale_str, path ? path : "", caption ? caption : "", label_line);
 }
 
 void silktex_latex_insert_at_cursor(SilktexEditor *editor, const char *before, const char *after)
@@ -125,6 +128,9 @@ void silktex_latex_insert_at_cursor(SilktexEditor *editor, const char *before, c
             gtk_text_buffer_get_iter_at_mark(buf, &mid, between);
             gtk_text_buffer_place_cursor(buf, &mid);
             gtk_text_buffer_delete_mark(buf, between);
+        } else {
+            /* Drop a selection: the next key would replace it, and maybe the new text too. */
+            gtk_text_buffer_place_cursor(buf, &insert);
         }
     }
     gtk_text_buffer_end_user_action(buf);
@@ -144,6 +150,13 @@ void silktex_latex_insert_environment(SilktexEditor *editor, const char *env)
     g_autofree char *before = g_strdup_printf("\\begin{%s}\n\t", env);
     g_autofree char *after = g_strdup_printf("\n\\end{%s}\n", env);
     silktex_latex_insert_at_cursor(editor, before, after);
+}
+
+/* "Insert" does nothing without a file, so only offer it once there is one. */
+static void on_path_changed(GtkEditable *entry, gpointer dlg)
+{
+    adw_alert_dialog_set_response_enabled(ADW_ALERT_DIALOG(dlg), "apply",
+                                          *gtk_editable_get_text(entry) != '\0');
 }
 
 typedef struct {
@@ -205,6 +218,7 @@ static void on_img_browse(GtkButton *b, gpointer ud)
                          g_object_ref(ctx->file_entry));
     g_object_unref(ls);
     g_object_unref(flt);
+    g_object_unref(d);
 }
 
 static void on_img_response(AdwAlertDialog *dlg, const char *resp, gpointer ud)
@@ -243,12 +257,16 @@ void silktex_latex_insert_image_dialog(GtkWindow *parent, SilktexEditor *editor)
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
 
     AdwEntryRow *row_file = ADW_ENTRY_ROW(adw_entry_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row_file), _("File Path"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row_file), _("Image File"));
     GtkWidget *btn = gtk_button_new_from_icon_name("folder-open-symbolic");
+    gtk_widget_set_tooltip_text(btn, _("Choose File…"));
     gtk_widget_add_css_class(btn, "flat");
     gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
     adw_entry_row_add_suffix(row_file, btn);
     ctx->file_entry = GTK_WIDGET(row_file);
+    adw_entry_row_set_activates_default(row_file, TRUE);
+    g_signal_connect(row_file, "changed", G_CALLBACK(on_path_changed), dlg);
+    adw_alert_dialog_set_response_enabled(dlg, "apply", FALSE);
     g_signal_connect(btn, "clicked", G_CALLBACK(on_img_browse), ctx);
 
     AdwEntryRow *row_cap = ADW_ENTRY_ROW(adw_entry_row_new());
@@ -306,6 +324,7 @@ void silktex_latex_insert_table_dialog(GtkWindow *parent, SilktexEditor *editor)
     adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
     adw_alert_dialog_add_response(dlg, "apply", _("Insert"));
     adw_alert_dialog_set_response_appearance(dlg, "apply", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dlg, "apply");
 
     GtkWidget *list = gtk_list_box_new();
     gtk_widget_add_css_class(list, "boxed-list");
@@ -373,6 +392,7 @@ void silktex_latex_insert_matrix_dialog(GtkWindow *parent, SilktexEditor *editor
     adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
     adw_alert_dialog_add_response(dlg, "apply", _("Insert"));
     adw_alert_dialog_set_response_appearance(dlg, "apply", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dlg, "apply");
 
     GtkWidget *list = gtk_list_box_new();
     gtk_widget_add_css_class(list, "boxed-list");
@@ -437,6 +457,7 @@ static void on_bib_browse(GtkButton *b, gpointer ud)
                          g_object_ref(ctx->file_row));
     g_object_unref(ls);
     g_object_unref(flt);
+    g_object_unref(d);
 }
 
 static void on_bib_response(AdwAlertDialog *dlg, const char *resp, gpointer ud)
@@ -465,10 +486,11 @@ void silktex_latex_insert_biblio_dialog(GtkWindow *parent, SilktexEditor *editor
     ctx->editor = editor;
 
     AdwAlertDialog *dlg = ADW_ALERT_DIALOG(adw_alert_dialog_new(
-        _("Insert Bibliography"), _("Insert \\bibliography command pointing to a .bib file.")));
+        _("Insert Bibliography"), _("Adds a bibliography from a .bib file at the cursor.")));
     adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
     adw_alert_dialog_add_response(dlg, "apply", _("Insert"));
     adw_alert_dialog_set_response_appearance(dlg, "apply", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dlg, "apply");
 
     GtkWidget *list = gtk_list_box_new();
     gtk_widget_add_css_class(list, "boxed-list");
@@ -477,9 +499,13 @@ void silktex_latex_insert_biblio_dialog(GtkWindow *parent, SilktexEditor *editor
     ctx->file_row = ADW_ENTRY_ROW(adw_entry_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(ctx->file_row), _("BibTeX File"));
     GtkWidget *btn = gtk_button_new_from_icon_name("folder-open-symbolic");
+    gtk_widget_set_tooltip_text(btn, _("Choose File…"));
     gtk_widget_add_css_class(btn, "flat");
     gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
     adw_entry_row_add_suffix(ctx->file_row, btn);
+    adw_entry_row_set_activates_default(ctx->file_row, TRUE);
+    g_signal_connect(ctx->file_row, "changed", G_CALLBACK(on_path_changed), dlg);
+    adw_alert_dialog_set_response_enabled(dlg, "apply", FALSE);
     g_signal_connect(btn, "clicked", G_CALLBACK(on_bib_browse), ctx);
 
     gtk_list_box_append(GTK_LIST_BOX(list), GTK_WIDGET(ctx->file_row));

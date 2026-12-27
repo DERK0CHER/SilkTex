@@ -584,7 +584,8 @@ static void bench_drain_sink(void)
 
 int main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    /* Never touch the developer's real config: every XDG dir points to a temp dir. */
+    g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
 
     /* latex generators */
     g_test_add_func("/bench/latex/table/small",                bench_generate_table_small);

@@ -13,6 +13,7 @@ src/collab.c
 src/compiler.c
 src/configfile.c
 src/editor.c
+src/git.c
 src/latex.c
 src/main.c
 src/prefs.c

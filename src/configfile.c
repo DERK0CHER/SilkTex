@@ -7,6 +7,7 @@
 #include "configfile.h"
 #include "constants.h"
 #include "utils.h"
+#include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -70,6 +71,26 @@ static gchar *conf_filepath = NULL;
  * g_key_file_get_string on every call.  Keyed by "group\x01key". */
 static GHashTable *string_cache = NULL;
 
+/* Keys that an older version or a hand-edited file lacks would otherwise read as 0, FALSE or "". */
+static gboolean add_missing_defaults(void)
+{
+    g_autoptr(GKeyFile) defaults = g_key_file_new();
+    g_key_file_load_from_data(defaults, default_config, strlen(default_config), G_KEY_FILE_NONE,
+                              NULL);
+    gboolean added = FALSE;
+    g_auto(GStrv) groups = g_key_file_get_groups(defaults, NULL);
+    for (int i = 0; groups[i]; i++) {
+        g_auto(GStrv) keys = g_key_file_get_keys(defaults, groups[i], NULL, NULL);
+        for (int j = 0; keys[j]; j++) {
+            if (g_key_file_has_key(key_file, groups[i], keys[j], NULL)) continue;
+            g_autofree gchar *value = g_key_file_get_value(defaults, groups[i], keys[j], NULL);
+            g_key_file_set_value(key_file, groups[i], keys[j], value);
+            added = TRUE;
+        }
+    }
+    return added;
+}
+
 void config_init(void)
 {
     g_free(conf_filepath);
@@ -93,8 +114,10 @@ void config_init(void)
         if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
             slog(L_WARNING, "Config file not found, using defaults\n");
         } else {
-            slog(L_ERROR, "Config file unreadable (%s), resetting to defaults\n",
-                 error->message);
+            g_autofree gchar *backup = g_strconcat(conf_filepath, ".bak", NULL);
+            gboolean kept = g_rename(conf_filepath, backup) == 0;
+            slog(L_ERROR, "Config file unreadable (%s), resetting to defaults%s%s\n",
+                 error->message, kept ? "; the old file is kept as " : "", kept ? backup : "");
         }
         g_clear_error(&error);
 
@@ -160,6 +183,8 @@ void config_init(void)
         g_key_file_set_string(key_file, "General", "config_version", C_PACKAGE_VERSION);
         config_save();
     }
+
+    if (add_missing_defaults()) config_save();
 
     slog(L_INFO, "Configuration file: %s\n", conf_filepath);
 }

@@ -41,7 +41,9 @@ struct _SilktexPrefs {
     AdwComboRow *row_snippet_mod1;
     AdwComboRow *row_snippet_mod2;
     GPtrArray *snippet_entries;
+    gboolean snippets_unreadable; /* snippets.json is broken: never write over it */
     GtkFlowBox *snippet_flow_box;
+    GtkWidget *snippet_empty_label;
     char *snippet_search_query;  /* casefolded current query, or NULL */
 
     GtkStringList *scheme_ids_light;
@@ -72,7 +74,7 @@ typedef struct {
     /* Overview / summary step */
     AdwEntryRow   *ov_name_row;
     AdwEntryRow   *ov_key_row;
-    AdwEntryRow   *ov_accel_row;
+    AdwActionRow  *ov_accel_row;
     GtkTextBuffer *ov_body_buf;
     GtkDropDown   *mod1_dd;
     GtkDropDown   *mod2_dd;
@@ -81,8 +83,9 @@ typedef struct {
 static char *extract_accel_letter(const char *accel);
 static void snippets_apply_modifiers(SilktexPrefs *self);
 static void snippets_rebuild_pills(SilktexPrefs *self);
-static char *display_to_body(const char *display);
+static gboolean snippets_save(SilktexPrefs *self);
 static GtkWidget *make_tab_stop_bar(GtkTextBuffer *buf);
+static void on_letter_row_validate(AdwEntryRow *row, GParamSpec *p, gpointer ud);
 
 G_DEFINE_FINAL_TYPE (SilktexPrefs, silktex_prefs, ADW_TYPE_PREFERENCES_DIALOG)
 
@@ -90,6 +93,13 @@ G_DEFINE_FINAL_TYPE (SilktexPrefs, silktex_prefs, ADW_TYPE_PREFERENCES_DIALOG)
     {
         if (self->apply_func) self->apply_func(self->apply_data);
     }
+
+static void show_toast(SilktexPrefs *self, const char *message)
+{
+    AdwToast *toast = adw_toast_new(message);
+    adw_toast_set_use_markup(toast, FALSE);
+    adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(self), toast);
+}
 
 static void ensure_snippet_editor_css(void)
 {
@@ -240,10 +250,19 @@ static void snippet_entry_free(gpointer data)
     g_free(e);
 }
 
+/* NULL unless the node is a string (snippets.json may be edited by hand). */
+static const char *json_node_string_or_null(JsonNode *node)
+{
+    if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING)
+        return NULL;
+    return json_node_get_string(node);
+}
+
 static void snippets_parse_file(SilktexPrefs *self)
 {
     g_clear_pointer(&self->snippet_entries, g_ptr_array_unref);
     self->snippet_entries = g_ptr_array_new_with_free_func(snippet_entry_free);
+    self->snippets_unreadable = FALSE;
 
     if (!self->snippets) return;
 
@@ -252,19 +271,24 @@ static void snippets_parse_file(SilktexPrefs *self)
     GError *error = NULL;
     if (!json_parser_load_from_file(parser, fname, &error)) {
         g_warning("Failed to parse snippets JSON: %s", error ? error->message : "unknown");
+        self->snippets_unreadable = !g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT);
         g_clear_error(&error);
         return;
     }
 
     JsonNode *root = json_parser_get_root(parser);
-    if (!JSON_NODE_HOLDS_OBJECT(root)) return;
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        self->snippets_unreadable = TRUE;
+        return;
+    }
 
     JsonObject *root_obj = json_node_get_object(root);
     g_autoptr(GList) members = json_object_get_members(root_obj);
     for (GList *l = members; l; l = l->next) {
         const char *member_name = l->data;
-        JsonObject *obj = json_object_get_object_member(root_obj, member_name);
-        if (!obj) continue;
+        JsonNode *entry_node = json_object_get_member(root_obj, member_name);
+        if (!entry_node || !JSON_NODE_HOLDS_OBJECT(entry_node)) continue;
+        JsonObject *obj = json_node_get_object(entry_node);
 
         SnippetEntry *e = g_new0(SnippetEntry, 1);
         e->name = g_strdup(member_name);
@@ -272,36 +296,37 @@ static void snippets_parse_file(SilktexPrefs *self)
         if (json_object_has_member(obj, "prefix")) {
             JsonNode *prefix_node = json_object_get_member(obj, "prefix");
             if (JSON_NODE_HOLDS_VALUE(prefix_node)) {
-                e->key = g_strdup(json_node_get_string(prefix_node));
+                e->key = g_strdup(json_node_string_or_null(prefix_node));
             } else if (JSON_NODE_HOLDS_ARRAY(prefix_node)) {
                 JsonArray *arr = json_node_get_array(prefix_node);
-                e->key = g_strdup(
-                    json_array_get_length(arr) > 0 ? json_array_get_string_element(arr, 0) : "");
+                e->key = g_strdup(json_array_get_length(arr) > 0
+                                      ? json_node_string_or_null(json_array_get_element(arr, 0))
+                                      : "");
             }
         }
         if (!e->key) e->key = g_strdup("");
 
-        e->accel = g_strdup(json_object_has_member(obj, "accelerator")
-                                ? json_object_get_string_member(obj, "accelerator")
-                                : "");
+        const char *accel = json_node_string_or_null(json_object_get_member(obj, "accelerator"));
+        e->accel = g_strdup(accel ? accel : "");
 
         if (json_object_has_member(obj, "description")) {
             g_free(e->name);
-            const char *desc = json_object_get_string_member(obj, "description");
+            const char *desc = json_node_string_or_null(json_object_get_member(obj, "description"));
             e->name = g_strdup((desc && *desc) ? desc : member_name);
         }
 
         if (json_object_has_member(obj, "body")) {
             JsonNode *body_node = json_object_get_member(obj, "body");
             if (JSON_NODE_HOLDS_VALUE(body_node)) {
-                e->body = g_strdup(json_node_get_string(body_node));
+                e->body = g_strdup(json_node_string_or_null(body_node));
             } else if (JSON_NODE_HOLDS_ARRAY(body_node)) {
                 JsonArray *arr = json_node_get_array(body_node);
                 GString *body = g_string_new(NULL);
                 guint len = json_array_get_length(arr);
                 for (guint i = 0; i < len; i++) {
                     if (i > 0) g_string_append_c(body, '\n');
-                    g_string_append(body, json_array_get_string_element(arr, i));
+                    const char *line = json_node_string_or_null(json_array_get_element(arr, i));
+                    g_string_append(body, line ? line : "");
                 }
                 e->body = g_string_free(body, FALSE);
             }
@@ -331,6 +356,7 @@ static void add_snippet_body_to_json(JsonBuilder *builder, const char *body)
 static gboolean snippets_write_file(SilktexPrefs *self, GError **error)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GHashTable) used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     json_builder_begin_object(builder);
 
     for (guint i = 0; self->snippet_entries && i < self->snippet_entries->len; i++) {
@@ -338,7 +364,15 @@ static gboolean snippets_write_file(SilktexPrefs *self, GError **error)
         if (!e->key || !e->name) continue;
         const char *name = (e->name && *e->name) ? e->name : e->key;
 
-        json_builder_set_member_name(builder, name);
+        /* Two snippets may share a name, but JSON members must not: the second would
+         * replace the first. The visible name is kept in "description". */
+        char *member = g_strdup(name);
+        for (int n = 2; g_hash_table_contains(used, member); n++) {
+            g_free(member);
+            member = g_strdup_printf("%s (%d)", name, n);
+        }
+        json_builder_set_member_name(builder, member);
+        g_hash_table_add(used, member);
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "prefix");
         json_builder_add_string_value(builder, e->key ? e->key : "");
@@ -427,24 +461,33 @@ static void on_scheme_dark(AdwComboRow *r, GParamSpec *p, gpointer ud)
 static void on_shellescape(AdwSwitchRow *r, GParamSpec *p, gpointer ud)
 {
     config_set_boolean("Compile", "shellescape", adw_switch_row_get_active(r));
+    fire_apply(SILKTEX_PREFS(ud));
 }
 static void on_synctex(AdwSwitchRow *r, GParamSpec *p, gpointer ud)
 {
     config_set_boolean("Compile", "synctex", adw_switch_row_get_active(r));
+    fire_apply(SILKTEX_PREFS(ud));
 }
 static void on_auto_compile(AdwSwitchRow *r, GParamSpec *p, gpointer ud)
 {
-    config_set_boolean("Compile", "auto_compile", adw_switch_row_get_active(r));
+    SilktexPrefs *self = SILKTEX_PREFS(ud);
+    gboolean val = adw_switch_row_get_active(r);
+    config_set_boolean("Compile", "auto_compile", val);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->row_compile_timer), val);
+    fire_apply(self);
 }
 static void on_compile_timer(AdwSpinRow *r, GParamSpec *p, gpointer ud)
 {
     config_set_integer("Compile", "timer", (int)adw_spin_row_get_value(r));
+    fire_apply(SILKTEX_PREFS(ud));
 }
 static void on_typesetter(AdwComboRow *r, GParamSpec *p, gpointer ud)
 {
     static const char *ts[] = {"pdflatex", "xelatex", "lualatex", "latexmk"};
     guint idx = adw_combo_row_get_selected(r);
-    if (idx < G_N_ELEMENTS(ts)) config_set_string("Compile", "typesetter", ts[idx]);
+    if (idx >= G_N_ELEMENTS(ts)) return;
+    config_set_string("Compile", "typesetter", ts[idx]);
+    fire_apply(SILKTEX_PREFS(ud));
 }
 
 static void on_autosave(AdwSwitchRow *r, GParamSpec *p, gpointer ud)
@@ -453,10 +496,12 @@ static void on_autosave(AdwSwitchRow *r, GParamSpec *p, gpointer ud)
     gboolean val = adw_switch_row_get_active(r);
     config_set_boolean("File", "autosaving", val);
     gtk_widget_set_sensitive(GTK_WIDGET(self->row_autosave_timer), val);
+    fire_apply(self);
 }
 static void on_autosave_timer(AdwSpinRow *r, GParamSpec *p, gpointer ud)
 {
     config_set_integer("File", "autosave_timer", (int)adw_spin_row_get_value(r));
+    fire_apply(SILKTEX_PREFS(ud));
 }
 
 static void silktex_prefs_init(SilktexPrefs *self)
@@ -485,12 +530,12 @@ static void silktex_prefs_init(SilktexPrefs *self)
     g_signal_connect(self->row_highlighting, "notify::active", G_CALLBACK(on_highlighting), self);
 
     self->row_textwrap = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_textwrap), _("Text Wrapping"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_textwrap), _("Wrap Long Lines"));
     adw_switch_row_set_active(self->row_textwrap, config_get_boolean("Editor", "textwrapping"));
     g_signal_connect(self->row_textwrap, "notify::active", G_CALLBACK(on_textwrap), self);
 
     self->row_wordwrap = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_wordwrap), _("Word Wrapping"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_wordwrap), _("Wrap Only Between Words"));
     adw_switch_row_set_active(self->row_wordwrap, config_get_boolean("Editor", "wordwrapping"));
     gtk_widget_set_sensitive(GTK_WIDGET(self->row_wordwrap),
                              config_get_boolean("Editor", "textwrapping"));
@@ -505,14 +550,14 @@ static void silktex_prefs_init(SilktexPrefs *self)
     adw_preferences_group_set_title(grp_input, _("Input"));
 
     self->row_autoindent = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_autoindent), _("Auto Indentation"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_autoindent), _("Automatic Indentation"));
     adw_switch_row_set_active(self->row_autoindent,
                               config_get_boolean("Editor", "autoindentation"));
     g_signal_connect(self->row_autoindent, "notify::active", G_CALLBACK(on_autoindent), self);
 
     self->row_spaces_tabs = ADW_SWITCH_ROW(adw_switch_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_spaces_tabs),
-                                  _("Spaces Instead of Tabs"));
+                                  _("Insert Spaces Instead of Tabs"));
     adw_switch_row_set_active(self->row_spaces_tabs,
                               config_get_boolean("Editor", "spaces_instof_tabs"));
     g_signal_connect(self->row_spaces_tabs, "notify::active", G_CALLBACK(on_spaces_tabs), self);
@@ -532,7 +577,7 @@ static void silktex_prefs_init(SilktexPrefs *self)
     GtkStringList *scheme_names_light = build_scheme_model(self, FALSE);
     self->row_scheme_light = ADW_COMBO_ROW(adw_combo_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_scheme_light),
-                                  _("Light Theme Scheme"));
+                                  _("Light Appearance"));
     adw_combo_row_set_model(self->row_scheme_light, G_LIST_MODEL(scheme_names_light));
     g_object_unref(scheme_names_light);
     int si_light = scheme_index_for_id(self->scheme_ids_light,
@@ -543,7 +588,7 @@ static void silktex_prefs_init(SilktexPrefs *self)
     GtkStringList *scheme_names_dark = build_scheme_model(self, TRUE);
     self->row_scheme_dark = ADW_COMBO_ROW(adw_combo_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_scheme_dark),
-                                  _("Dark Theme Scheme"));
+                                  _("Dark Appearance"));
     adw_combo_row_set_model(self->row_scheme_dark, G_LIST_MODEL(scheme_names_dark));
     g_object_unref(scheme_names_dark);
     int si_dark = scheme_index_for_id(self->scheme_ids_dark,
@@ -586,12 +631,17 @@ static void silktex_prefs_init(SilktexPrefs *self)
 
     self->row_shellescape = ADW_SWITCH_ROW(adw_switch_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_shellescape),
-                                  _("Shell Escape (-shell-escape)"));
+                                  _("Shell Escape"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(self->row_shellescape),
+        _("Lets documents run external programs. Only turn this on for documents you trust."));
     adw_switch_row_set_active(self->row_shellescape, config_get_boolean("Compile", "shellescape"));
     g_signal_connect(self->row_shellescape, "notify::active", G_CALLBACK(on_shellescape), self);
 
     self->row_synctex = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_synctex), _("SyncTeX Support"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_synctex), _("SyncTeX"));
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(self->row_synctex),
+                                _("Jump between the source and the PDF preview"));
     adw_switch_row_set_active(self->row_synctex, config_get_boolean("Compile", "synctex"));
     g_signal_connect(self->row_synctex, "notify::active", G_CALLBACK(on_synctex), self);
 
@@ -600,11 +650,11 @@ static void silktex_prefs_init(SilktexPrefs *self)
     adw_preferences_group_add(grp_ts, GTK_WIDGET(self->row_synctex));
 
     AdwPreferencesGroup *grp_timing = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(grp_timing, _("Auto-Compile"));
+    adw_preferences_group_set_title(grp_timing, _("Automatic Compilation"));
 
     self->row_auto_compile = ADW_SWITCH_ROW(adw_switch_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_auto_compile),
-                                  _("Auto-Compile on Edit"));
+                                  _("Compile While Editing"));
     adw_switch_row_set_active(self->row_auto_compile,
                               config_get_boolean("Compile", "auto_compile"));
     g_signal_connect(self->row_auto_compile, "notify::active", G_CALLBACK(on_auto_compile), self);
@@ -613,6 +663,8 @@ static void silktex_prefs_init(SilktexPrefs *self)
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_compile_timer),
                                   _("Compile Delay (seconds)"));
     adw_spin_row_set_value(self->row_compile_timer, config_get_integer("Compile", "timer"));
+    gtk_widget_set_sensitive(GTK_WIDGET(self->row_compile_timer),
+                             config_get_boolean("Compile", "auto_compile"));
     g_signal_connect(self->row_compile_timer, "notify::value", G_CALLBACK(on_compile_timer), self);
 
     adw_preferences_group_add(grp_timing, GTK_WIDGET(self->row_auto_compile));
@@ -627,16 +679,16 @@ static void silktex_prefs_init(SilktexPrefs *self)
     adw_preferences_page_set_icon_name(files_page, "document-save-symbolic");
 
     AdwPreferencesGroup *grp_autosave = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(grp_autosave, _("Auto-Save"));
+    adw_preferences_group_set_title(grp_autosave, _("Automatic Saving"));
 
     self->row_autosave = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_autosave), _("Enable Auto-Save"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_autosave), _("Save Automatically"));
     adw_switch_row_set_active(self->row_autosave, config_get_boolean("File", "autosaving"));
     g_signal_connect(self->row_autosave, "notify::active", G_CALLBACK(on_autosave), self);
 
     self->row_autosave_timer = ADW_SPIN_ROW(adw_spin_row_new_with_range(1, 60, 1));
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->row_autosave_timer),
-                                  _("Auto-Save Interval (minutes)"));
+                                  _("Interval (minutes)"));
     adw_spin_row_set_value(self->row_autosave_timer, config_get_integer("File", "autosave_timer"));
     gtk_widget_set_sensitive(GTK_WIDGET(self->row_autosave_timer),
                              config_get_boolean("File", "autosaving"));
@@ -740,28 +792,34 @@ static void import_texstudio_macro(SilktexPrefs *self, const char *filename)
         return;
     }
     JsonNode *root = json_parser_get_root(parser);
-    if (!JSON_NODE_HOLDS_OBJECT(root)) return;
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return;
     JsonObject *obj = json_node_get_object(root);
 
-    const char *name   = json_object_has_member(obj, "name")   ? json_object_get_string_member(obj, "name")   : NULL;
-    const char *abbrev = json_object_has_member(obj, "abbrev") ? json_object_get_string_member(obj, "abbrev") : NULL;
+    const char *name = json_node_string_or_null(json_object_get_member(obj, "name"));
+    const char *abbrev = json_node_string_or_null(json_object_get_member(obj, "abbrev"));
 
-    const char *raw_body = NULL;
-    if (json_object_has_member(obj, "tag")) {
-        JsonNode *tag_node = json_object_get_member(obj, "tag");
-        if (JSON_NODE_HOLDS_ARRAY(tag_node)) {
-            JsonArray *arr = json_node_get_array(tag_node);
-            if (json_array_get_length(arr) > 1)
-                raw_body = json_array_get_string_element(arr, 1);
+    /* "tag" is the macro text: one string, or an array with one string per line. */
+    g_autoptr(GString) raw_body = g_string_new(NULL);
+    JsonNode *tag_node = json_object_get_member(obj, "tag");
+    if (tag_node && JSON_NODE_HOLDS_ARRAY(tag_node)) {
+        JsonArray *arr = json_node_get_array(tag_node);
+        for (guint i = 0; i < json_array_get_length(arr); i++) {
+            const char *line = json_node_string_or_null(json_array_get_element(arr, i));
+            if (i > 0) g_string_append_c(raw_body, '\n');
+            g_string_append(raw_body, line ? line : "");
         }
+    } else {
+        const char *text = json_node_string_or_null(tag_node);
+        g_string_append(raw_body, text ? text : "");
     }
-    if (!raw_body || !*raw_body) return;
+    /* "%SCRIPT" macros are TeXstudio JavaScript, not text to insert. */
+    if (raw_body->len == 0 || g_str_has_prefix(raw_body->str, "%SCRIPT")) return;
 
     SnippetEntry *e = g_new0(SnippetEntry, 1);
     e->name  = g_strdup((name && *name) ? name : (abbrev && *abbrev ? abbrev : "Imported"));
     e->key   = g_strdup((abbrev && *abbrev) ? abbrev : "");
     e->accel = g_strdup("");
-    e->body  = texstudio_tab_stops_to_vscode(raw_body);
+    e->body  = texstudio_tab_stops_to_vscode(raw_body->str);
     g_ptr_array_add(self->snippet_entries, e);
 }
 
@@ -826,12 +884,26 @@ static void on_import_file_chosen(GObject *src, GAsyncResult *res, gpointer ud)
     g_object_unref(file);
     if (!path) return;
 
+    if (!self->snippet_entries) return;
+    guint before = self->snippet_entries->len;
+
     if (g_str_has_suffix(path, ".txsMacro"))
         import_texstudio_macro(self, path);
     else  /* .cfg or anything else → try Gummi */
         import_gummi_snippets(self, path);
 
+    guint added = self->snippet_entries->len - before;
+    if (added == 0) {
+        show_toast(self, _("No snippets found in this file"));
+        return;
+    }
     snippets_rebuild_pills(self);
+    if (snippets_save(self)) {
+        g_autofree char *msg = g_strdup_printf(
+            g_dngettext(GETTEXT_PACKAGE, "%u snippet imported", "%u snippets imported", added),
+            added);
+        show_toast(self, msg);
+    }
 }
 
 static void on_snippet_import(GtkButton *btn, gpointer ud)
@@ -865,18 +937,24 @@ static void on_snippet_import(GtkButton *btn, gpointer ud)
 
 /* ── End import helpers ─────────────────────────────────────────────────── */
 
-static void on_snippet_save(GtkButton *btn, gpointer ud)
+/* Snippets are written with every change, like all other settings in this dialog. */
+static gboolean snippets_save(SilktexPrefs *self)
 {
-    (void)btn;
-    SilktexPrefs *self = SILKTEX_PREFS(ud);
-    if (!self->snippets || !self->snippet_entries) return;
+    if (!self->snippets || !self->snippet_entries) return FALSE;
+    if (self->snippets_unreadable) {
+        show_toast(self, _("Not saved: snippets.json is damaged. Repair the file or reset the snippets."));
+        return FALSE;
+    }
     GError *err = NULL;
     if (!snippets_write_file(self, &err)) {
-        g_warning("Failed to save snippets: %s", err ? err->message : "unknown");
+        g_autofree char *msg = g_strdup_printf(_("Could not save snippets: %s"),
+                                               err ? err->message : _("unknown error"));
+        show_toast(self, msg);
         g_clear_error(&err);
-    } else {
-        silktex_snippets_reload(self->snippets);
+        return FALSE;
     }
+    silktex_snippets_reload(self->snippets);
+    return TRUE;
 }
 
 static void on_snippet_reset_response(AdwAlertDialog *dialog, const char *response, gpointer ud)
@@ -895,7 +973,9 @@ static void on_snippet_reset(GtkButton *btn, gpointer ud)
     SilktexPrefs *self = SILKTEX_PREFS(ud);
     if (!self->snippets) return;
     AdwAlertDialog *dlg = ADW_ALERT_DIALOG(adw_alert_dialog_new(
-        _("Reset snippets?"), _("This replaces all custom snippets with defaults.")));
+        _("Reset Snippets?"),
+        _("All your own snippets will be replaced by the defaults. "
+          "The previous file is kept as snippets.json.bak.")));
     adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
     adw_alert_dialog_add_response(dlg, "reset", _("Reset"));
     adw_alert_dialog_set_response_appearance(dlg, "reset", ADW_RESPONSE_DESTRUCTIVE);
@@ -922,18 +1002,69 @@ static const struct {
 
 static const char *wizard_step_names[]   = {"identity", "command", "shortcut", "overview"};
 static const char *wizard_step_titles[]  = {
-    N_("Name and Trigger"), N_("Snippet"), N_("Shortcut"), N_("Save")
+    N_("Name and Trigger"), N_("Snippet"), N_("Shortcut"), N_("Review")
 };
 
+static guint modifier_choice_index_for(const char *name);
+
+static guint global_modifier_mask(void)
+{
+    guint m1 = modifier_choice_index_for(config_get_string("Snippets", "modifier1"));
+    guint m2 = modifier_choice_index_for(config_get_string("Snippets", "modifier2"));
+    return MODIFIER_CHOICES[m1].gdk_mask | MODIFIER_CHOICES[m2].gdk_mask;
+}
+
+/* A single character becomes its key name ("," → "comma"); names like "F3" stay as they are. */
+static const char *accel_key_name(const char *letter)
+{
+    if (!letter || g_utf8_strlen(letter, -1) != 1) return letter;
+    return gdk_keyval_name(gdk_unicode_to_keyval(g_utf8_get_char(letter)));
+}
+
+/* A bare key follows the global modifiers, so only store modifiers that differ from them. */
 static char *build_accel_from_parts(guint mod1_idx, guint mod2_idx, const char *letter)
 {
+    const char *key = accel_key_name(letter);
+    if (!key || !*key) return g_strdup("");
+    if (mod1_idx >= G_N_ELEMENTS(MODIFIER_CHOICES)) mod1_idx = 0;
+    if (mod2_idx >= G_N_ELEMENTS(MODIFIER_CHOICES)) mod2_idx = 0;
+
+    guint mask = MODIFIER_CHOICES[mod1_idx].gdk_mask | MODIFIER_CHOICES[mod2_idx].gdk_mask;
+    if (mask == 0 || mask == global_modifier_mask()) return g_strdup(key);
+
     GString *s = g_string_new(NULL);
-    if (mod1_idx < G_N_ELEMENTS(MODIFIER_CHOICES) && MODIFIER_CHOICES[mod1_idx].config[0] != '\0')
-        g_string_append_printf(s, "<%s>", MODIFIER_CHOICES[mod1_idx].config);
-    if (mod2_idx < G_N_ELEMENTS(MODIFIER_CHOICES) && MODIFIER_CHOICES[mod2_idx].config[0] != '\0')
+    if (mod1_idx > 0) g_string_append_printf(s, "<%s>", MODIFIER_CHOICES[mod1_idx].config);
+    if (mod2_idx > 0 && mod2_idx != mod1_idx)
         g_string_append_printf(s, "<%s>", MODIFIER_CHOICES[mod2_idx].config);
-    if (letter && *letter) g_string_append(s, letter);
+    g_string_append(s, key);
     return g_string_free(s, FALSE);
+}
+
+/* "Shift+Alt+B" for a stored accelerator; NULL if it has none or it is not valid. */
+static char *accel_to_label(const char *accel)
+{
+    guint keyval = 0;
+    GdkModifierType mods = 0;
+    if (!accel || !*accel) return NULL;
+    if (strchr(accel, '<')) {
+        gtk_accelerator_parse(accel, &keyval, &mods);
+    } else {
+        keyval = gdk_keyval_from_name(accel);
+        mods = global_modifier_mask();
+    }
+    if (keyval == 0 || keyval == GDK_KEY_VoidSymbol || mods == 0) return NULL;
+    return gtk_accelerator_get_label(keyval, mods);
+}
+
+static void on_letter_row_validate(AdwEntryRow *row, GParamSpec *p, gpointer ud)
+{
+    (void)p;
+    (void)ud;
+    const char *key = accel_key_name(gtk_editable_get_text(GTK_EDITABLE(row)));
+    if (key && *key && gdk_keyval_from_name(key) == GDK_KEY_VoidSymbol)
+        gtk_widget_add_css_class(GTK_WIDGET(row), "error");
+    else
+        gtk_widget_remove_css_class(GTK_WIDGET(row), "error");
 }
 
 static void snippet_wizard_update_overview(SnippetWizard *w)
@@ -951,7 +1082,8 @@ static void snippet_wizard_update_overview(SnippetWizard *w)
 
     gtk_editable_set_text(GTK_EDITABLE(w->ov_name_row), name ? name : "");
     gtk_editable_set_text(GTK_EDITABLE(w->ov_key_row), key ? key : "");
-    gtk_editable_set_text(GTK_EDITABLE(w->ov_accel_row), accel ? accel : "");
+    g_autofree char *accel_label = accel_to_label(accel);
+    adw_action_row_set_subtitle(w->ov_accel_row, accel_label ? accel_label : _("None"));
     gtk_text_buffer_set_text(w->ov_body_buf, body ? body : "", -1);
 }
 
@@ -968,7 +1100,9 @@ static void snippet_wizard_set_step(SnippetWizard *w, int step)
 
 static void snippet_wizard_free(gpointer data)
 {
-    g_free(data);
+    SnippetWizard *w = data;
+    g_object_unref(w->prefs);
+    g_free(w);
 }
 
 static void on_snippet_wizard_back(GtkButton *btn, gpointer ud)
@@ -983,13 +1117,6 @@ static void on_snippet_wizard_next(GtkButton *btn, gpointer ud)
     snippet_wizard_set_step(w, w->step + 1);
 }
 
-static void on_snippet_wizard_discard(GtkButton *btn, gpointer ud)
-{
-    (void)btn;
-    AdwDialog *dialog = ADW_DIALOG(ud);
-    adw_dialog_close(dialog);
-}
-
 static void on_snippet_wizard_save(GtkButton *btn, gpointer ud)
 {
     (void)btn;
@@ -999,11 +1126,12 @@ static void on_snippet_wizard_save(GtkButton *btn, gpointer ud)
     SnippetEntry *e = g_new0(SnippetEntry, 1);
     e->name = g_strdup(gtk_editable_get_text(GTK_EDITABLE(w->ov_name_row)));
     e->key = g_strdup(gtk_editable_get_text(GTK_EDITABLE(w->ov_key_row)));
-    e->accel = g_strdup(gtk_editable_get_text(GTK_EDITABLE(w->ov_accel_row)));
+    e->accel = build_accel_from_parts(gtk_drop_down_get_selected(w->mod1_dd),
+                                      gtk_drop_down_get_selected(w->mod2_dd),
+                                      gtk_editable_get_text(GTK_EDITABLE(w->letter_row)));
     GtkTextIter s, t;
     gtk_text_buffer_get_bounds(w->ov_body_buf, &s, &t);
-    g_autofree char *body_disp = gtk_text_buffer_get_text(w->ov_body_buf, &s, &t, FALSE);
-    e->body = display_to_body(body_disp);
+    e->body = gtk_text_buffer_get_text(w->ov_body_buf, &s, &t, FALSE);
 
     if (!e->name || !*e->name) {
         g_free(e->name);
@@ -1015,6 +1143,7 @@ static void on_snippet_wizard_save(GtkButton *btn, gpointer ud)
 
     g_ptr_array_add(self->snippet_entries, e);
     snippets_rebuild_pills(self);
+    snippets_save(self);
     adw_dialog_close(w->dialog);
 }
 
@@ -1077,11 +1206,20 @@ static void on_snippet_modifier_changed(AdwComboRow *row, GParamSpec *p, gpointe
     fire_apply(self);
 }
 
+/* Gives a dialog its title and close button. */
+static GtkWidget *wrap_with_header_bar(GtkWidget *content)
+{
+    GtkWidget *view = adw_toolbar_view_new();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), adw_header_bar_new());
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(view), content);
+    return view;
+}
+
 static void on_snippet_new(GtkButton *btn, gpointer ud)
 {
     SilktexPrefs *self = SILKTEX_PREFS(ud);
     SnippetWizard *w = g_new0(SnippetWizard, 1);
-    w->prefs = self;
+    w->prefs = g_object_ref(self);
     w->dialog = adw_dialog_new();
     adw_dialog_set_title(w->dialog, _("New Snippet"));
     adw_dialog_set_content_width(w->dialog, 620);
@@ -1098,18 +1236,22 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
 
     /* Step 0 — Name and Trigger */
     GtkWidget *p1 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    AdwPreferencesGroup *grp_id = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+    adw_preferences_group_set_description(
+        grp_id, _("Type the trigger in the editor and press Tab to insert the snippet."));
     w->name_row = ADW_ENTRY_ROW(adw_entry_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->name_row), _("Shortcut Name"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->name_row), _("Name"));
     w->key_row = ADW_ENTRY_ROW(adw_entry_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->key_row), _("Tab Trigger"));
-    gtk_box_append(GTK_BOX(p1), GTK_WIDGET(w->name_row));
-    gtk_box_append(GTK_BOX(p1), GTK_WIDGET(w->key_row));
+    adw_preferences_group_add(grp_id, GTK_WIDGET(w->name_row));
+    adw_preferences_group_add(grp_id, GTK_WIDGET(w->key_row));
+    gtk_box_append(GTK_BOX(p1), GTK_WIDGET(grp_id));
 
     /* Step 1 — Snippet body */
     GtkWidget *p2 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget *body_desc = gtk_label_new(
-        _("Write the snippet body. Use the • button to insert tab stops — "
-          "they will be visited in order when you expand the snippet."));
+        _("Write the text to insert. The Tab key visits the tab stops $1, $2, … in order; "
+          "the cursor ends at $0."));
     gtk_label_set_wrap(GTK_LABEL(body_desc), TRUE);
     gtk_widget_set_halign(body_desc, GTK_ALIGN_START);
     gtk_widget_add_css_class(body_desc, "dim-label");
@@ -1117,6 +1259,8 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
     setup_snippet_source_buffer(body_buf);
     w->body_buf = GTK_TEXT_BUFFER(body_buf);
     GtkWidget *body_view = gtk_source_view_new_with_buffer(body_buf);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(body_view), TRUE);
+    g_object_unref(body_buf); /* now owned by the view */
     setup_snippet_source_view(body_view);
     gtk_widget_set_vexpand(body_view, TRUE);
     GtkWidget *body_scrolled = gtk_scrolled_window_new();
@@ -1131,7 +1275,8 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
     /* Step 2 — Shortcut (modifiers + letter) using AdwComboRow for consistency */
     GtkWidget *p3 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     AdwPreferencesGroup *grp_sc = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(grp_sc, _("Modifiers"));
+    adw_preferences_group_set_description(
+        grp_sc, _("Optional: a key combination that inserts the snippet anywhere."));
     w->mod1_dd = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(build_modifier_model()), NULL));
     w->mod2_dd = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(build_modifier_model()), NULL));
     gtk_drop_down_set_selected(w->mod1_dd,
@@ -1150,33 +1295,26 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
     adw_preferences_group_add(grp_sc, GTK_WIDGET(mod1_ar));
     adw_preferences_group_add(grp_sc, GTK_WIDGET(mod2_ar));
     w->letter_row = ADW_ENTRY_ROW(adw_entry_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->letter_row), _("Letter"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->letter_row), _("Key"));
+    g_signal_connect(w->letter_row, "notify::text", G_CALLBACK(on_letter_row_validate), NULL);
+    adw_preferences_group_add(grp_sc, GTK_WIDGET(w->letter_row));
     gtk_box_append(GTK_BOX(p3), GTK_WIDGET(grp_sc));
-    gtk_box_append(GTK_BOX(p3), GTK_WIDGET(w->letter_row));
 
     /* Step 3 — Overview / Save */
     GtkWidget *p4 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    /* Discard + Save at the top of this page */
-    GtkWidget *p4_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *p4_discard = gtk_button_new_with_label(_("Discard"));
-    gtk_widget_add_css_class(p4_discard, "destructive-action");
-    g_signal_connect(p4_discard, "clicked", G_CALLBACK(on_snippet_wizard_discard), w->dialog);
-    GtkWidget *p4_spacer = gtk_label_new(NULL);
-    gtk_widget_set_hexpand(p4_spacer, TRUE);
-    gtk_box_append(GTK_BOX(p4_top), p4_discard);
-    gtk_box_append(GTK_BOX(p4_top), p4_spacer);
-    gtk_box_append(GTK_BOX(p4), p4_top);
-
     w->ov_name_row = ADW_ENTRY_ROW(adw_entry_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->ov_name_row), _("Name"));
     w->ov_key_row = ADW_ENTRY_ROW(adw_entry_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->ov_key_row), _("Tab Trigger"));
-    w->ov_accel_row = ADW_ENTRY_ROW(adw_entry_row_new());
+    w->ov_accel_row = ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(w->ov_accel_row), _("Shortcut"));
+    gtk_widget_add_css_class(GTK_WIDGET(w->ov_accel_row), "property");
     GtkSourceBuffer *ov_buf = gtk_source_buffer_new(NULL);
     setup_snippet_source_buffer(ov_buf);
     w->ov_body_buf = GTK_TEXT_BUFFER(ov_buf);
     GtkWidget *ov_view = gtk_source_view_new_with_buffer(ov_buf);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(ov_view), TRUE);
+    g_object_unref(ov_buf); /* now owned by the view */
     setup_snippet_source_view(ov_view);
     gtk_widget_set_vexpand(ov_view, TRUE);
     GtkWidget *ov_scrolled = gtk_scrolled_window_new();
@@ -1184,9 +1322,11 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(ov_scrolled), ov_view);
     g_signal_connect(ov_buf, "changed", G_CALLBACK(on_snippet_editor_text_changed), ov_scrolled);
     snippet_editor_update_height(GTK_TEXT_BUFFER(ov_buf), ov_scrolled);
-    gtk_box_append(GTK_BOX(p4), GTK_WIDGET(w->ov_name_row));
-    gtk_box_append(GTK_BOX(p4), GTK_WIDGET(w->ov_key_row));
-    gtk_box_append(GTK_BOX(p4), GTK_WIDGET(w->ov_accel_row));
+    AdwPreferencesGroup *grp_ov = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+    adw_preferences_group_add(grp_ov, GTK_WIDGET(w->ov_name_row));
+    adw_preferences_group_add(grp_ov, GTK_WIDGET(w->ov_key_row));
+    adw_preferences_group_add(grp_ov, GTK_WIDGET(w->ov_accel_row));
+    gtk_box_append(GTK_BOX(p4), GTK_WIDGET(grp_ov));
     gtk_box_append(GTK_BOX(p4), ov_scrolled);
 
     gtk_stack_add_named(w->stack, p1, "identity");
@@ -1209,7 +1349,7 @@ static void on_snippet_new(GtkButton *btn, gpointer ud)
     gtk_box_append(GTK_BOX(actions), GTK_WIDGET(w->btn_save));
     gtk_box_append(GTK_BOX(root), actions);
 
-    adw_dialog_set_child(w->dialog, root);
+    adw_dialog_set_child(w->dialog, wrap_with_header_bar(root));
     g_object_set_data_full(G_OBJECT(w->dialog), "snippet-wizard", w, snippet_wizard_free);
     snippet_wizard_set_step(w, 0);
     adw_dialog_present(w->dialog, GTK_WIDGET(self));
@@ -1220,6 +1360,7 @@ static void on_snippet_remove_at(SilktexPrefs *self, guint idx)
     if (!self->snippet_entries || idx >= self->snippet_entries->len) return;
     g_ptr_array_remove_index(self->snippet_entries, idx);
     snippets_rebuild_pills(self);
+    snippets_save(self);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1239,6 +1380,7 @@ typedef struct {
 static void snippet_edit_ctx_free(gpointer data)
 {
     SnippetEditCtx *ctx = data;
+    g_object_unref(ctx->prefs);
     g_free(ctx->orig_name);
     g_free(ctx->orig_key);
     g_free(ctx->orig_body);
@@ -1275,9 +1417,19 @@ static void on_edit_body_changed(GtkTextBuffer *buf, gpointer ud)
     SnippetEntry *e = g_ptr_array_index(ctx->prefs->snippet_entries, ctx->idx);
     GtkTextIter s, t;
     gtk_text_buffer_get_bounds(buf, &s, &t);
-    g_autofree char *disp = gtk_text_buffer_get_text(buf, &s, &t, FALSE);
     g_free(e->body);
-    e->body = display_to_body(disp);
+    e->body = gtk_text_buffer_get_text(buf, &s, &t, FALSE);
+}
+
+static void on_snippet_edit_closed(AdwDialog *dialog, gpointer ud)
+{
+    (void)dialog;
+    SnippetEditCtx *ctx = ud;
+    if (!ctx->prefs->snippet_entries || ctx->idx >= ctx->prefs->snippet_entries->len) return;
+    SnippetEntry *e = g_ptr_array_index(ctx->prefs->snippet_entries, ctx->idx);
+    if (g_strcmp0(e->name, ctx->orig_name) != 0 || g_strcmp0(e->key, ctx->orig_key) != 0 ||
+        g_strcmp0(e->body, ctx->orig_body) != 0 || g_strcmp0(e->accel, ctx->orig_accel) != 0)
+        snippets_save(ctx->prefs);
 }
 
 static void rebuild_edit_accel(SnippetEditCtx *ctx, GtkDropDown *mod1, GtkDropDown *mod2,
@@ -1311,6 +1463,7 @@ static void on_snippet_edit_delete_confirm(AdwAlertDialog *dlg, const char *resp
     if (g_strcmp0(response, "delete") != 0) return;
     SnippetEditCtx *ctx = ud;
     on_snippet_remove_at(ctx->prefs, ctx->idx);
+    ctx->idx = G_MAXUINT; /* the index now belongs to the next snippet */
     adw_dialog_close(ctx->dialog);
 }
 
@@ -1321,12 +1474,13 @@ static void on_snippet_edit_delete(GtkButton *btn, gpointer ud)
     if (!ctx->prefs->snippet_entries || ctx->idx >= ctx->prefs->snippet_entries->len) return;
     SnippetEntry *e = g_ptr_array_index(ctx->prefs->snippet_entries, ctx->idx);
 
-    AdwAlertDialog *confirm = ADW_ALERT_DIALOG(adw_alert_dialog_new(
-        _("Delete Snippet?"),
-        e->name && *e->name ? e->name : _("This snippet")));
+    g_autofree char *body = g_strdup_printf(_("“%s” will be permanently deleted."),
+                                            e->name && *e->name ? e->name : _("Unnamed"));
+    AdwAlertDialog *confirm = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Delete Snippet?"), body));
     adw_alert_dialog_add_responses(confirm, "cancel", _("Cancel"), "delete", _("Delete"), NULL);
     adw_alert_dialog_set_response_appearance(confirm, "delete", ADW_RESPONSE_DESTRUCTIVE);
     adw_alert_dialog_set_default_response(confirm, "cancel");
+    adw_alert_dialog_set_close_response(confirm, "cancel");
 
     /* ctx stays alive as long as the edit dialog is open */
     g_signal_connect(confirm, "response", G_CALLBACK(on_snippet_edit_delete_confirm), ctx);
@@ -1347,76 +1501,37 @@ static void on_snippet_edit_discard(GtkButton *btn, gpointer ud)
     adw_dialog_close(ctx->dialog);
 }
 
-/* U+2022 BULLET used as a display stand-in for $N tab stops in the body editor. */
-#define TAB_STOP_BULLET "\xe2\x97\x8f"  /* U+25CF BLACK CIRCLE */
-
-/* Replace $0, $1, … with • for display in the body editor. */
-static char *body_to_display(const char *body)
+/* Highest N of all $N and ${N…} in the body; 0 if there are none. */
+static int highest_tab_stop(const char *body)
 {
-    if (!body) return g_strdup("");
-    GString *out = g_string_new(NULL);
-    const char *p = body;
-    while (*p) {
-        if (*p == '$') {
-            const char *q = p + 1;
-            while (*q >= '0' && *q <= '9') q++;
-            if (q > p + 1) {
-                g_string_append(out, TAB_STOP_BULLET);
-                p = q;
-                continue;
-            }
-        }
-        const char *next = g_utf8_next_char(p);
-        g_string_append_len(out, p, next - p);
-        p = next;
+    int max = 0;
+    for (const char *p = strchr(body, '$'); p; p = strchr(p + 1, '$')) {
+        const char *digits = p[1] == '{' ? p + 2 : p + 1;
+        if (g_ascii_isdigit(*digits)) max = MAX(max, atoi(digits));
     }
-    return g_string_free(out, FALSE);
+    return max;
 }
 
-/* Replace each • with $1, $2, … in order for storage. */
-static char *display_to_body(const char *display)
-{
-    if (!display) return g_strdup("");
-    GString *out = g_string_new(NULL);
-    int n = 1;
-    const char *p = display;
-    while (*p) {
-        gunichar c = g_utf8_get_char(p);
-        if (c == 0x25CF) {
-            g_string_append_printf(out, "$%d", n++);
-            p = g_utf8_next_char(p);
-        } else {
-            const char *next = g_utf8_next_char(p);
-            g_string_append_len(out, p, next - p);
-            p = next;
-        }
-    }
-    return g_string_free(out, FALSE);
-}
-
-static void on_insert_bullet(GtkButton *btn, gpointer ud)
+static void on_insert_tab_stop(GtkButton *btn, gpointer ud)
 {
     (void)btn;
-    gtk_text_buffer_insert_at_cursor(GTK_TEXT_BUFFER(ud), TAB_STOP_BULLET, -1);
+    GtkTextBuffer *buf = GTK_TEXT_BUFFER(ud);
+    GtkTextIter s, e;
+    gtk_text_buffer_get_bounds(buf, &s, &e);
+    g_autofree char *body = gtk_text_buffer_get_text(buf, &s, &e, FALSE);
+    g_autofree char *stop = g_strdup_printf("$%d", highest_tab_stop(body) + 1);
+    gtk_text_buffer_insert_at_cursor(buf, stop, -1);
 }
 
 static GtkWidget *make_tab_stop_bar(GtkTextBuffer *buf)
 {
-    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_widget_set_margin_top(bar, 4);
-    gtk_widget_set_margin_bottom(bar, 2);
-    GtkWidget *lbl = gtk_label_new(_("Tab stop:"));
-    gtk_widget_add_css_class(lbl, "dim-label");
-    GtkWidget *btn = gtk_button_new();
-    gtk_widget_add_css_class(btn, "flat");
-    gtk_widget_set_tooltip_text(btn, _("Insert a tab stop (●1, ●2, … in order)"));
-    GtkWidget *btn_lbl = gtk_label_new(TAB_STOP_BULLET);
-    gtk_widget_add_css_class(btn_lbl, "monospace");
-    gtk_button_set_child(GTK_BUTTON(btn), btn_lbl);
-    g_signal_connect(btn, "clicked", G_CALLBACK(on_insert_bullet), buf);
-    gtk_box_append(GTK_BOX(bar), lbl);
-    gtk_box_append(GTK_BOX(bar), btn);
-    return bar;
+    GtkWidget *btn = gtk_button_new_with_label(_("Insert Tab Stop"));
+    gtk_widget_set_halign(btn, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(btn, 4);
+    gtk_widget_set_margin_bottom(btn, 6);
+    gtk_widget_set_tooltip_text(btn, _("Insert the next placeholder: $1, $2, …"));
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_insert_tab_stop), buf);
+    return btn;
 }
 
 static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
@@ -1425,7 +1540,7 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     SnippetEntry *e = g_ptr_array_index(self->snippet_entries, idx);
 
     SnippetEditCtx *ctx = g_new0(SnippetEditCtx, 1);
-    ctx->prefs      = self;
+    ctx->prefs      = g_object_ref(self);
     ctx->idx        = idx;
     ctx->orig_name  = g_strdup(e->name);
     ctx->orig_key   = g_strdup(e->key);
@@ -1438,6 +1553,7 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     adw_dialog_set_content_width(dlg, 500);
     adw_dialog_set_content_height(dlg, 580);
     g_object_set_data_full(G_OBJECT(dlg), "edit-ctx", ctx, snippet_edit_ctx_free);
+    g_signal_connect(dlg, "closed", G_CALLBACK(on_snippet_edit_closed), ctx);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_margin_start(root, 12);
@@ -1461,7 +1577,11 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     /* Parse existing accel to pre-fill modifiers + letter */
     g_autofree char *letter_str = extract_accel_letter(e->accel);
     guint m1_idx = 0, m2_idx = 0;
-    if (e->accel) {
+    if (!e->accel || e->accel[0] != '<') {
+        /* No modifiers of its own: the global ones apply. */
+        m1_idx = modifier_choice_index_for(config_get_string("Snippets", "modifier1"));
+        m2_idx = modifier_choice_index_for(config_get_string("Snippets", "modifier2"));
+    } else {
         /* Find up to two <Mod> prefixes */
         const char *p = e->accel;
         guint *slots[] = {&m1_idx, &m2_idx};
@@ -1486,7 +1606,7 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     gtk_drop_down_set_selected(mod2_dd, m2_idx);
 
     AdwEntryRow *letter_row = ADW_ENTRY_ROW(adw_entry_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(letter_row), _("Shortcut Letter"));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(letter_row), _("Shortcut Key"));
     gtk_editable_set_text(GTK_EDITABLE(letter_row), letter_str);
 
     /* Signal pack for mod+letter → accel rebuild */
@@ -1499,6 +1619,7 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     g_signal_connect(mod1_dd, "notify::selected", G_CALLBACK(on_edit_mod_changed), mod_pack);
     g_signal_connect(mod2_dd, "notify::selected", G_CALLBACK(on_edit_mod_changed), mod_pack);
     g_signal_connect(letter_row, "notify::text", G_CALLBACK(on_edit_letter_changed), mod_pack);
+    g_signal_connect(letter_row, "notify::text", G_CALLBACK(on_letter_row_validate), NULL);
 
     AdwActionRow *mod1_ar = ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(mod1_ar), _("Modifier 1"));
@@ -1518,13 +1639,16 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
 
     /* Body editor */
     AdwPreferencesGroup *body_grp = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(body_grp, _("Snippet Body"));
+    adw_preferences_group_set_title(body_grp, _("Text"));
+    adw_preferences_group_set_description(
+        body_grp, _("The Tab key visits $1, $2, … in order; the cursor ends at $0."));
     GtkSourceBuffer *sbuf = gtk_source_buffer_new(NULL);
     setup_snippet_source_buffer(sbuf);
-    g_autofree char *body_disp = body_to_display(e->body ? e->body : "");
-    gtk_text_buffer_set_text(GTK_TEXT_BUFFER(sbuf), body_disp, -1);
+    gtk_text_buffer_set_text(GTK_TEXT_BUFFER(sbuf), e->body ? e->body : "", -1);
     g_signal_connect(sbuf, "changed", G_CALLBACK(on_edit_body_changed), ctx);
     GtkWidget *bview = gtk_source_view_new_with_buffer(sbuf);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(bview), TRUE);
+    g_object_unref(sbuf); /* now owned by the view */
     setup_snippet_source_view(bview);
     gtk_widget_set_vexpand(bview, TRUE);
     GtkWidget *bscroll = gtk_scrolled_window_new();
@@ -1554,7 +1678,7 @@ static void snippet_edit_dialog_show(SilktexPrefs *self, guint idx)
     gtk_box_append(GTK_BOX(bottom_bar), btn_done);
     gtk_box_append(GTK_BOX(root), bottom_bar);
 
-    adw_dialog_set_child(dlg, root);
+    adw_dialog_set_child(dlg, wrap_with_header_bar(root));
     adw_dialog_present(dlg, GTK_WIDGET(self));
 }
 
@@ -1587,6 +1711,21 @@ static gboolean snippet_pill_filter(GtkFlowBoxChild *child, gpointer ud)
     return FALSE;
 }
 
+static void snippets_update_empty_label(SilktexPrefs *self)
+{
+    if (!self->snippet_flow_box) return;
+    gboolean any = FALSE;
+    GtkFlowBoxChild *child;
+    for (int i = 0; !any && (child = gtk_flow_box_get_child_at_index(self->snippet_flow_box, i));
+         i++)
+        any = snippet_pill_filter(child, self);
+    gtk_label_set_text(GTK_LABEL(self->snippet_empty_label),
+                       self->snippets_unreadable
+                           ? _("snippets.json is damaged. Repair the file or reset the snippets.")
+                           : _("No snippets found"));
+    gtk_widget_set_visible(self->snippet_empty_label, !any);
+}
+
 static void on_snippet_search_changed(GtkEditable *entry, gpointer ud)
 {
     SilktexPrefs *self = SILKTEX_PREFS(ud);
@@ -1595,6 +1734,7 @@ static void on_snippet_search_changed(GtkEditable *entry, gpointer ud)
     if (q && *q) self->snippet_search_query = g_utf8_casefold(q, -1);
     if (self->snippet_flow_box)
         gtk_flow_box_invalidate_filter(self->snippet_flow_box);
+    snippets_update_empty_label(self);
 }
 
 static void snippets_rebuild_pills(SilktexPrefs *self)
@@ -1616,6 +1756,11 @@ static void snippets_rebuild_pills(SilktexPrefs *self)
         GtkWidget *pill = gtk_button_new_with_label(
             (e->name && *e->name) ? e->name : _("Unnamed"));
         gtk_widget_add_css_class(pill, "pill");
+        g_autofree char *shortcut = accel_to_label(e->accel);
+        g_autofree char *tooltip =
+            shortcut ? g_strdup_printf(_("Trigger: %s, shortcut: %s"), e->key, shortcut)
+                     : g_strdup_printf(_("Trigger: %s"), e->key);
+        gtk_widget_set_tooltip_text(pill, tooltip);
         g_object_set_data(G_OBJECT(pill), "snippet-idx", GUINT_TO_POINTER(i));
         g_signal_connect(pill, "clicked", G_CALLBACK(on_snippet_pill_clicked), self);
         gtk_flow_box_insert(self->snippet_flow_box, pill, -1);
@@ -1625,6 +1770,7 @@ static void snippets_rebuild_pills(SilktexPrefs *self)
         if (child)
             g_object_set_data(G_OBJECT(child), "snippet-idx", GUINT_TO_POINTER(i));
     }
+    snippets_update_empty_label(self);
 }
 
 void silktex_prefs_set_snippets(SilktexPrefs *self, SilktexSnippets *snippets)
@@ -1639,10 +1785,8 @@ void silktex_prefs_set_snippets(SilktexPrefs *self, SilktexSnippets *snippets)
     AdwPreferencesGroup *grp_mods = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
     adw_preferences_group_set_title(grp_mods, _("Shortcut Modifiers"));
     adw_preferences_group_set_description(
-        grp_mods, _("Pick two modifier keys to combine with each snippet's "
-                    "letter.  Press Modifier 1 + Modifier 2 + Letter to expand "
-                    "the snippet.  After expansion, Tab cycles through the "
-                    "$1, $2, … placeholders; $0 is the final landing position."));
+        grp_mods, _("Hold these keys and press a snippet's key to insert it. "
+                    "At least one modifier is needed for the shortcuts to work."));
 
     GtkStringList *mod_model_1 = build_modifier_model();
     GtkStringList *mod_model_2 = build_modifier_model();
@@ -1670,29 +1814,23 @@ void silktex_prefs_set_snippets(SilktexPrefs *self, SilktexSnippets *snippets)
     adw_preferences_page_add(snip_page, grp_mods);
 
     AdwPreferencesGroup *grp_list = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-    adw_preferences_group_set_title(grp_list, _("Manage Snippets"));
+    adw_preferences_group_set_title(grp_list, _("Snippets"));
     adw_preferences_group_set_description(
-        grp_list, _("Stored as VS Code-style JSON in snippets.json.  SilkTex adds "
-                    "an optional \"accelerator\" field for global shortcut letters."));
+        grp_list, _("Type a snippet's trigger in the editor and press Tab to insert it."));
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_margin_top(toolbar, 4);
     gtk_widget_set_margin_bottom(toolbar, 4);
 
-    GtkWidget *btn_save   = gtk_button_new_with_label(_("Save"));
-    GtkWidget *btn_reset  = gtk_button_new_with_label(_("Reset"));
-    GtkWidget *btn_new    = gtk_button_new_with_label(_("New"));
+    GtkWidget *btn_reset  = gtk_button_new_with_label(_("Reset…"));
+    GtkWidget *btn_new    = gtk_button_new_with_label(_("New…"));
     GtkWidget *btn_import = gtk_button_new_with_label(_("Import…"));
-    gtk_widget_add_css_class(btn_save, "suggested-action");
-    gtk_widget_set_hexpand(btn_save, FALSE);
-    g_signal_connect(btn_save,   "clicked", G_CALLBACK(on_snippet_save),   self);
     g_signal_connect(btn_reset,  "clicked", G_CALLBACK(on_snippet_reset),  self);
     g_signal_connect(btn_new,    "clicked", G_CALLBACK(on_snippet_new),    self);
     g_signal_connect(btn_import, "clicked", G_CALLBACK(on_snippet_import), self);
 
     gtk_box_append(GTK_BOX(toolbar), btn_new);
     gtk_box_append(GTK_BOX(toolbar), btn_import);
-    gtk_box_append(GTK_BOX(toolbar), btn_save);
     gtk_box_append(GTK_BOX(toolbar), btn_reset);
 
     GtkWidget *search = gtk_search_entry_new();
@@ -1716,6 +1854,12 @@ void silktex_prefs_set_snippets(SilktexPrefs *self, SilktexSnippets *snippets)
     adw_preferences_group_add(grp_list, toolbar);
     adw_preferences_group_add(grp_list, search);
     adw_preferences_group_add(grp_list, GTK_WIDGET(self->snippet_flow_box));
+
+    self->snippet_empty_label = gtk_label_new(NULL);
+    gtk_label_set_wrap(GTK_LABEL(self->snippet_empty_label), TRUE);
+    gtk_widget_add_css_class(self->snippet_empty_label, "dim-label");
+    gtk_widget_set_margin_top(self->snippet_empty_label, 12);
+    adw_preferences_group_add(grp_list, self->snippet_empty_label);
     adw_preferences_page_add(snip_page, grp_list);
 
     snippets_parse_file(self);

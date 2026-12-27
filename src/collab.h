@@ -21,8 +21,8 @@ void silktex_collab_setup_window   (SilktexWindow *window);
 
 /* Connect an editor to the collaboration layer.
  * Hooks into the buffer's insert-text / delete-range signals.
- * Lazily spawns silktex-node on the first call.
- * Safe to call on every tab — only the first call starts the node.
+ * Call it for the active tab; silktex-node is only spawned once the user
+ * starts or joins a session.
  * No-op while a session is active or pending: the session stays bound to
  * the editor it was started on, so opening new tabs doesn't disrupt it. */
 void silktex_collab_connect_editor (SilktexEditor *editor);

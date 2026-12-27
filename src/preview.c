@@ -5,6 +5,7 @@
  */
 
 #include "preview.h"
+#include "i18n.h"
 #include <adwaita.h>
 #if defined(__has_include)
 #if __has_include(<poppler.h>)
@@ -41,6 +42,7 @@ struct _SilktexPreview {
 
     GtkWidget *scrolled_window;
     GtkWidget *drawing_area;
+    GtkWidget *empty_page; /* shown instead of scrolled_window while there is no PDF */
 
     PopplerDocument *document;
     char *pdf_path;
@@ -93,6 +95,12 @@ static void silktex_preview_invalidate_cache(SilktexPreview *self)
     g_clear_pointer(&self->page_geom, g_free);
     self->geom_n_pages = 0;
     self->total_height = 0;
+}
+
+static void update_empty_state(SilktexPreview *self)
+{
+    gtk_widget_set_visible(self->scrolled_window, self->document != NULL);
+    gtk_widget_set_visible(self->empty_page, self->document == NULL);
 }
 
 static void on_scale_factor_changed(SilktexPreview *self, GParamSpec *pspec, GObject *obj)
@@ -341,7 +349,8 @@ static void ensure_visible_surfaces(SilktexPreview *self, int first_vis, int las
 
 static void preview_bg_color(SilktexPreview *self, double *r, double *g, double *b)
 {
-    static const char *candidates[] = {"view_bg_color", "theme_bg_color"};
+    /* Not the view colour: it is white in light mode, like the pages themselves. */
+    static const char *candidates[] = {"sidebar_bg_color", "theme_bg_color"};
 
     gboolean from_theme = FALSE;
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -409,17 +418,7 @@ static void draw_func(GtkDrawingArea *area, cairo_t *cr, int width, int height, 
     cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
     cairo_paint(cr);
 
-    if (self->document == NULL) {
-        cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 16);
-        const char *text = "No PDF loaded";
-        cairo_text_extents_t extents;
-        cairo_text_extents(cr, text, &extents);
-        cairo_move_to(cr, (width - extents.width) / 2, (height + extents.height) / 2);
-        cairo_show_text(cr, text);
-        return;
-    }
+    if (self->document == NULL) return;
 
     silktex_preview_render_pages(self);
 
@@ -443,7 +442,7 @@ static void draw_func(GtkDrawingArea *area, cairo_t *cr, int width, int height, 
         cairo_scale(cr, scale_ratio, scale_ratio);
         draw_surface_with_optional_invert(cr, self->cached_surface, 0, 0, lw, lh, self->inverted);
         cairo_restore(cr);
-        return;
+        goto magnifier;
     }
 
     if (!geometry_is_valid(self)) return;
@@ -475,6 +474,7 @@ static void draw_func(GtkDrawingArea *area, cairo_t *cr, int width, int height, 
         y += dh + PAGE_GAP_BETWEEN;
     }
 
+magnifier:
     /* ── Magnifier overlay ────────────────────────────────────── */
     if (self->magnifier_active) {
         const double R   = 88.0;  /* radius in logical pixels */
@@ -567,6 +567,7 @@ static void silktex_preview_dispose(GObject *object)
     g_clear_pointer(&self->pdf_path, g_free);
     g_clear_pointer(&self->page_surfaces, g_ptr_array_unref);
     g_clear_pointer(&self->scrolled_window, gtk_widget_unparent);
+    g_clear_pointer(&self->empty_page, gtk_widget_unparent);
     G_OBJECT_CLASS(silktex_preview_parent_class)->dispose(object);
 }
 
@@ -611,16 +612,25 @@ static void silktex_preview_set_property(GObject *object, guint prop_id, const G
     }
 }
 
-static void silktex_preview_size_allocate(GtkWidget *widget, int width, int height, int baseline)
+/* Fit to the new size on the next frame, not while the viewport is being allocated. */
+static gboolean fit_zoom_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
 {
+    (void)clock;
+    (void)data;
     SilktexPreview *self = SILKTEX_PREVIEW(widget);
-    GTK_WIDGET_CLASS(silktex_preview_parent_class)->size_allocate(widget, width, height, baseline);
-
-    if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_WIDTH) {
+    self->fit_tick_id = 0;
+    if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_WIDTH)
         silktex_preview_zoom_fit_width(self);
-    } else if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_PAGE) {
+    else if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_PAGE)
         silktex_preview_zoom_fit_page(self);
-    }
+    return G_SOURCE_REMOVE;
+}
+
+static void on_viewport_resized(SilktexPreview *self)
+{
+    if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_CUSTOM || self->fit_tick_id != 0) return;
+    self->fit_tick_id =
+        gtk_widget_add_tick_callback(GTK_WIDGET(self), fit_zoom_tick, NULL, NULL);
 }
 
 static void silktex_preview_class_init(SilktexPreviewClass *klass)
@@ -631,7 +641,6 @@ static void silktex_preview_class_init(SilktexPreviewClass *klass)
     object_class->dispose = silktex_preview_dispose;
     object_class->get_property = silktex_preview_get_property;
     object_class->set_property = silktex_preview_set_property;
-    widget_class->size_allocate = silktex_preview_size_allocate;
 
     properties[PROP_PAGE] = g_param_spec_int("page", NULL, NULL, 0, G_MAXINT, 0, G_PARAM_READWRITE);
     properties[PROP_N_PAGES] =
@@ -868,9 +877,23 @@ static void silktex_preview_init(SilktexPreview *self)
 
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(self->scrolled_window), self->drawing_area);
 
+    self->empty_page = adw_status_page_new();
+    adw_status_page_set_icon_name(ADW_STATUS_PAGE(self->empty_page), "x-office-document-symbolic");
+    adw_status_page_set_title(ADW_STATUS_PAGE(self->empty_page), _("No Preview"));
+    adw_status_page_set_description(ADW_STATUS_PAGE(self->empty_page),
+                                    _("The PDF appears here once the document compiles"));
+    gtk_widget_add_css_class(self->empty_page, "compact");
+    gtk_widget_set_parent(self->empty_page, GTK_WIDGET(self));
+    update_empty_state(self);
+
+    GtkAdjustment *hadj =
+        gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(self->scrolled_window));
     GtkAdjustment *vadj =
         gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scrolled_window));
     g_signal_connect(vadj, "value-changed", G_CALLBACK(on_vadj_value_changed), self);
+    /* The page size of the adjustments is the size of the viewport. */
+    g_signal_connect_swapped(hadj, "notify::page-size", G_CALLBACK(on_viewport_resized), self);
+    g_signal_connect_swapped(vadj, "notify::page-size", G_CALLBACK(on_viewport_resized), self);
 
     g_signal_connect_object(self->drawing_area, "notify::scale-factor",
                             G_CALLBACK(on_scale_factor_changed), self, G_CONNECT_SWAPPED);
@@ -893,11 +916,16 @@ gboolean silktex_preview_load_file(SilktexPreview *self, const char *path)
     gboolean same_path = (self->pdf_path != NULL && g_strcmp0(self->pdf_path, path) == 0);
     int saved_page = self->current_page;
 
-    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
-    if (uri == NULL) return FALSE;
-
+    /* Poppler reads pages from the file only when they are drawn, but the next compile run
+     * writes into the same file. Work on a copy in memory. */
     GError *error = NULL;
-    PopplerDocument *new_doc = poppler_document_new_from_file(uri, NULL, &error);
+    PopplerDocument *new_doc = NULL;
+    char *data;
+    gsize len;
+    if (g_file_get_contents(path, &data, &len, &error)) {
+        g_autoptr(GBytes) bytes = g_bytes_new_take(data, len);
+        new_doc = poppler_document_new_from_bytes(bytes, NULL, &error);
+    }
     if (new_doc == NULL) {
         if (error) {
             g_warning("Failed to load PDF: %s", error->message);
@@ -909,6 +937,7 @@ gboolean silktex_preview_load_file(SilktexPreview *self, const char *path)
     silktex_preview_invalidate_cache(self);
     g_clear_object(&self->document);
     self->document = new_doc;
+    update_empty_state(self);
 
     /* `path` may alias self->pdf_path (see silktex_preview_refresh) — copy first. */
     char *new_path = g_strdup(path);
@@ -957,6 +986,7 @@ void silktex_preview_clear(SilktexPreview *self)
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
     silktex_preview_invalidate_cache(self);
     g_clear_object(&self->document);
+    update_empty_state(self);
     g_clear_pointer(&self->pdf_path, g_free);
     self->n_pages = 0;
     self->current_page = 0;
@@ -974,9 +1004,9 @@ int silktex_preview_get_page(SilktexPreview *self)
 void silktex_preview_set_page(SilktexPreview *self, int page)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
+    if (self->n_pages <= 0) return;
 
-    if (page < 0) page = 0;
-    if (page >= self->n_pages && self->n_pages > 0) page = self->n_pages - 1;
+    page = CLAMP(page, 0, self->n_pages - 1);
 
     if (self->current_page != page) {
         self->current_page = page;
@@ -988,7 +1018,7 @@ void silktex_preview_set_page(SilktexPreview *self, int page)
     if (self->layout == SILKTEX_PREVIEW_LAYOUT_CONTINUOUS) {
         GtkAdjustment *vadj =
             gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scrolled_window));
-        if (vadj != NULL && geometry_is_valid(self) && page < self->n_pages) {
+        if (vadj != NULL && geometry_is_valid(self)) {
             double y = self->page_geom[page].y;
             self->scrolling_programmatically = TRUE;
             gtk_adjustment_set_value(vadj, y);
@@ -1031,6 +1061,33 @@ double silktex_preview_get_zoom(SilktexPreview *self)
     return self->zoom;
 }
 
+/* Call after self->zoom changed from old_zoom: keeps the same part of the document in the middle
+ * of the viewport. The exact size is set when the pages are laid out again; until then a scaled
+ * one keeps the new position inside the scroll range. */
+static void keep_scroll_position(SilktexPreview *self, double old_zoom)
+{
+    double ratio = self->zoom / old_zoom;
+    GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(self->scrolled_window);
+    GtkAdjustment *adjs[] = {gtk_scrolled_window_get_hadjustment(sw),
+                             gtk_scrolled_window_get_vadjustment(sw)};
+    GtkDrawingArea *area = GTK_DRAWING_AREA(self->drawing_area);
+
+    gtk_drawing_area_set_content_width(
+        area, MAX((int)ceil(gtk_drawing_area_get_content_width(area) * ratio), 1));
+    gtk_drawing_area_set_content_height(
+        area, MAX((int)ceil(gtk_drawing_area_get_content_height(area) * ratio), 1));
+
+    self->scrolling_programmatically = TRUE;
+    for (guint i = 0; i < G_N_ELEMENTS(adjs); i++) {
+        double half = gtk_adjustment_get_page_size(adjs[i]) / 2.0;
+        double middle = gtk_adjustment_get_value(adjs[i]) + half;
+        if (ratio > 1.0)
+            gtk_adjustment_set_upper(adjs[i], gtk_adjustment_get_upper(adjs[i]) * ratio);
+        gtk_adjustment_set_value(adjs[i], middle * ratio - half);
+    }
+    self->scrolling_programmatically = FALSE;
+}
+
 void silktex_preview_set_zoom(SilktexPreview *self, double zoom)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
@@ -1038,7 +1095,9 @@ void silktex_preview_set_zoom(SilktexPreview *self, double zoom)
     if (zoom < 0.1) zoom = 0.1;
     if (zoom > 10.0) zoom = 10.0;
     if (fabs(self->zoom - zoom) > 0.001) {
+        double old_zoom = self->zoom;
         self->zoom = zoom;
+        keep_scroll_position(self, old_zoom);
         silktex_preview_invalidate_cache(self);
         g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ZOOM]);
         gtk_widget_queue_draw(self->drawing_area);
@@ -1048,38 +1107,13 @@ void silktex_preview_set_zoom(SilktexPreview *self, double zoom)
 void silktex_preview_zoom_in(SilktexPreview *self)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
-    if (self->zoom_mode != SILKTEX_PREVIEW_ZOOM_CUSTOM) return;
     silktex_preview_set_zoom(self, self->zoom * 1.2);
 }
 
 void silktex_preview_zoom_out(SilktexPreview *self)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
-    if (self->zoom_mode != SILKTEX_PREVIEW_ZOOM_CUSTOM) return;
     silktex_preview_set_zoom(self, self->zoom / 1.2);
-}
-
-static gboolean fit_zoom_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
-{
-    (void)clock;
-    (void)data;
-    SilktexPreview *self = SILKTEX_PREVIEW(widget);
-    if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_WIDTH) {
-        silktex_preview_zoom_fit_width(self);
-        return G_SOURCE_CONTINUE;
-    }
-    if (self->zoom_mode == SILKTEX_PREVIEW_ZOOM_FIT_PAGE) {
-        silktex_preview_zoom_fit_page(self);
-        return G_SOURCE_CONTINUE;
-    }
-    self->fit_tick_id = 0;
-    return G_SOURCE_REMOVE;
-}
-
-static void ensure_fit_tick(SilktexPreview *self)
-{
-    if (self->fit_tick_id == 0)
-        self->fit_tick_id = gtk_widget_add_tick_callback(GTK_WIDGET(self), fit_zoom_tick, NULL, NULL);
 }
 
 static gboolean on_rerender_debounce(gpointer user_data)
@@ -1102,7 +1136,6 @@ void silktex_preview_zoom_fit_width(SilktexPreview *self)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
     self->zoom_mode = SILKTEX_PREVIEW_ZOOM_FIT_WIDTH;
-    ensure_fit_tick(self);
     if (self->document == NULL) return;
     int widget_width = gtk_widget_get_width(GTK_WIDGET(self));
     if (widget_width > 0 && self->page_width > 0) {
@@ -1110,7 +1143,9 @@ void silktex_preview_zoom_fit_width(SilktexPreview *self)
         if (new_zoom < 0.1) new_zoom = 0.1;
         if (new_zoom > 10.0) new_zoom = 10.0;
         if (fabs(self->zoom - new_zoom) > 0.001) {
+            double old_zoom = self->zoom;
             self->zoom = new_zoom;
+            keep_scroll_position(self, old_zoom);
             g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ZOOM]);
             /* Update content dims now so the scrolled window doesn't show a
              * spurious scrollbar while the debounce re-render is pending. */
@@ -1135,7 +1170,6 @@ void silktex_preview_zoom_fit_page(SilktexPreview *self)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
     self->zoom_mode = SILKTEX_PREVIEW_ZOOM_FIT_PAGE;
-    ensure_fit_tick(self);
     if (self->document == NULL) return;
     int widget_width = gtk_widget_get_width(GTK_WIDGET(self));
     int widget_height = gtk_widget_get_height(GTK_WIDGET(self));
@@ -1146,7 +1180,9 @@ void silktex_preview_zoom_fit_page(SilktexPreview *self)
         if (new_zoom < 0.1) new_zoom = 0.1;
         if (new_zoom > 10.0) new_zoom = 10.0;
         if (fabs(self->zoom - new_zoom) > 0.001) {
+            double old_zoom = self->zoom;
             self->zoom = new_zoom;
+            keep_scroll_position(self, old_zoom);
             g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ZOOM]);
             int new_lw = (int)ceil(self->page_width * self->zoom);
             int new_lh = (int)ceil(self->page_height * self->zoom);
@@ -1228,7 +1264,7 @@ gboolean silktex_preview_get_inverted(SilktexPreview *self)
     return self->inverted;
 }
 
-/* pdf_y uses bottom-left origin — flip to top-left canvas coords before scrolling. */
+/* SyncTeX coordinates count from the top left corner of the page, like the canvas. */
 void silktex_preview_scroll_to_position(SilktexPreview *self, double pdf_x, double pdf_y)
 {
     g_return_if_fail(SILKTEX_IS_PREVIEW(self));
@@ -1253,7 +1289,7 @@ void silktex_preview_scroll_to_position(SilktexPreview *self, double pdf_x, doub
         if (page_x < 0) page_x = PAGE_PADDING;
 
         double canvas_x = page_x + pdf_x * self->zoom;
-        double canvas_y = PAGE_PADDING + (self->page_height - pdf_y) * self->zoom;
+        double canvas_y = PAGE_PADDING + pdf_y * self->zoom;
         (void)lh;
 
         double viewport_h = gtk_adjustment_get_page_size(vadj);
@@ -1275,7 +1311,7 @@ void silktex_preview_scroll_to_position(SilktexPreview *self, double pdf_x, doub
         if (page_x < 0) page_x = PAGE_PADDING;
 
         double canvas_x = page_x + pdf_x * self->zoom;
-        double canvas_y = strip_y + (self->page_height - pdf_y) * self->zoom;
+        double canvas_y = strip_y + pdf_y * self->zoom;
         (void)lh;
 
         double viewport_h = gtk_adjustment_get_page_size(vadj);

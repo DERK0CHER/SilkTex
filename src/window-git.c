@@ -79,6 +79,14 @@ static void set_action_enabled(SilktexWindow *self, const char *name, gboolean e
     }
 }
 
+/* TRUE while a stage/commit/pull/push runs; a second one would fail on Git's index lock. */
+#define GIT_BUSY_KEY "silktex-git-busy"
+
+static gboolean git_is_busy(SilktexWindow *self)
+{
+    return g_object_get_data(G_OBJECT(self), GIT_BUSY_KEY) != NULL;
+}
+
 /*
  * Disable win.git-* actions when the git binary is missing so menu entries
  * do not advertise features that cannot run.
@@ -86,18 +94,50 @@ static void set_action_enabled(SilktexWindow *self, const char *name, gboolean e
 void silktex_window_git_update_actions(SilktexWindow *self)
 {
     gboolean has_git = silktex_git_is_available();
+    gboolean idle = !git_is_busy(self);
 
     set_action_enabled(self, "git-status", has_git);
     set_action_enabled(self, "git-commit", has_git);
-    set_action_enabled(self, "git-pull", has_git);
-    set_action_enabled(self, "git-push", has_git);
+    set_action_enabled(self, "git-pull", has_git && idle);
+    set_action_enabled(self, "git-push", has_git && idle);
+}
+
+static gboolean file_has_staged_change(const SilktexGitFile *file);
+
+/* The dialog's default widget is the commit button. */
+static void update_commit_button(SilktexWindow *self)
+{
+    gboolean has_staged = FALSE;
+    for (guint i = 0; self->git_status != NULL && i < self->git_status->files->len; i++)
+        has_staged |= file_has_staged_change(g_ptr_array_index(self->git_status->files, i));
+
+    g_autofree char *message = g_strdup(gtk_editable_get_text(self->git_commit_message));
+    GtkWidget *commit = adw_dialog_get_default_widget(self->git_dialog);
+    gtk_widget_set_sensitive(commit,
+                             has_staged && *g_strstrip(message) != '\0' && !git_is_busy(self));
+    gtk_widget_set_tooltip_text(commit, !has_staged ? _("Stage at least one file first") : NULL);
+}
+
+static void set_git_busy(SilktexWindow *self, gboolean busy)
+{
+    g_object_set_data(G_OBJECT(self), GIT_BUSY_KEY, GINT_TO_POINTER(busy));
+    silktex_window_git_update_actions(self);
+    if (self->git_dialog != NULL) {
+        gtk_widget_set_sensitive(GTK_WIDGET(self->git_list), !busy);
+        update_commit_button(self);
+    }
 }
 
 static const char *status_label_for_file(const SilktexGitFile *file)
 {
     if (file->index_status == '?' && file->worktree_status == '?') return _("Untracked");
+    if (file->index_status == 'U' || file->worktree_status == 'U' ||
+        (file->index_status == file->worktree_status && strchr("AD", file->index_status)))
+        return _("Conflict");
     if (file->index_status != ' ' && file->worktree_status != ' ') return _("Staged and modified");
+    if (file->index_status == 'D') return _("Deleted, staged");
     if (file->index_status != ' ') return _("Staged");
+    if (file->worktree_status == 'D') return _("Deleted");
     if (file->worktree_status != ' ') return _("Modified");
     return _("Clean");
 }
@@ -180,6 +220,23 @@ static const char *success_message_for_operation(GitOperation op)
     return _("Git operation completed");
 }
 
+static const char *error_heading_for_operation(GitOperation op)
+{
+    switch (op) {
+    case GIT_OP_STAGE:
+        return _("Could Not Stage File");
+    case GIT_OP_UNSTAGE:
+        return _("Could Not Unstage File");
+    case GIT_OP_COMMIT:
+        return _("Commit Failed");
+    case GIT_OP_PULL:
+        return _("Pull Failed");
+    case GIT_OP_PUSH:
+        return _("Push Failed");
+    }
+    return _("Git Operation Failed");
+}
+
 static void update_git_dialog(SilktexWindow *self);
 
 static void on_git_operation_finished(GObject *source, GAsyncResult *result, gpointer user_data)
@@ -196,10 +253,17 @@ static void on_git_operation_finished(GObject *source, GAsyncResult *result, gpo
     GError *error = NULL;
     g_autofree char *output = g_task_propagate_pointer(task, &error);
 
+    set_git_busy(self, FALSE);
+
     if (error != NULL) {
-        silktex_window_show_toast(self, error->message);
+        /* Git explains failures over several lines; a toast would cut them off. */
+        AdwDialog *dialog =
+            adw_alert_dialog_new(error_heading_for_operation(op->op), error->message);
+        adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "close", _("Close"));
+        adw_dialog_present(dialog, GTK_WIDGET(self));
         g_clear_error(&error);
     } else {
+        if (op->op == GIT_OP_PULL) silktex_window_reload_unmodified(self);
         const char *message = success_message_for_operation(op->op);
         silktex_window_show_toast(self, message);
         if (op->op == GIT_OP_COMMIT && self->git_commit_message != NULL) {
@@ -219,6 +283,8 @@ static void run_git_operation(SilktexWindow *self, GitOperation op, const char *
         silktex_window_show_toast(self, _("No Git repository for the active document"));
         return;
     }
+    if (git_is_busy(self)) return;
+    set_git_busy(self, TRUE);
 
     GitOperationData *data = g_new0(GitOperationData, 1);
     g_weak_ref_init(&data->win_ref, G_OBJECT(self));
@@ -243,12 +309,15 @@ static void on_git_stage_clicked(GtkButton *button, gpointer user_data)
 static void add_git_status_row(SilktexWindow *self, const SilktexGitFile *file)
 {
     GtkWidget *row = adw_action_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), file->path);
+    g_autofree char *title = g_filename_display_name(file->path);
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     adw_action_row_set_subtitle(ADW_ACTION_ROW(row), status_label_for_file(file));
 
     if (file_has_unstaged_change(file)) {
         GtkWidget *button = gtk_button_new_with_label(_("Stage"));
         gtk_widget_add_css_class(button, "flat");
+        gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
 
         GitFileActionData *data = g_new0(GitFileActionData, 1);
         data->self = g_object_ref(self);
@@ -262,6 +331,7 @@ static void add_git_status_row(SilktexWindow *self, const SilktexGitFile *file)
     if (file_has_staged_change(file)) {
         GtkWidget *button = gtk_button_new_with_label(_("Unstage"));
         gtk_widget_add_css_class(button, "flat");
+        gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
 
         GitFileActionData *data = g_new0(GitFileActionData, 1);
         data->self = g_object_ref(self);
@@ -275,11 +345,18 @@ static void add_git_status_row(SilktexWindow *self, const SilktexGitFile *file)
     gtk_list_box_append(self->git_list, row);
 }
 
+static void on_git_commit_message_changed(GtkEditable *editable, gpointer user_data)
+{
+    (void)editable;
+    update_commit_button(SILKTEX_WINDOW(user_data));
+}
+
 static void update_git_dialog(SilktexWindow *self)
 {
     if (self->git_dialog == NULL) return;
 
     clear_git_list(self);
+    update_commit_button(self);
 
     if (self->git_status == NULL) {
         gtk_label_set_label(self->git_branch_label, _("No Git repository"));
@@ -324,7 +401,7 @@ static void git_status_thread(GTask *task, gpointer source_object, gpointer task
     GitStatusTaskData *d = g_task_get_task_data(task);
     if (d == NULL || d->path == NULL) {
         g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                                "Git status: missing path");
+                                _("Save the active document before using Git"));
         return;
     }
 
@@ -448,7 +525,7 @@ static void on_git_dialog_commit_clicked(GtkButton *button, gpointer user_data)
     run_git_operation(self, GIT_OP_COMMIT, NULL, trimmed);
 }
 
-static GtkWidget *build_git_dialog_content(SilktexWindow *self)
+static GtkWidget *build_git_dialog_content(SilktexWindow *self, AdwDialog *dialog)
 {
     GtkWidget *toolbarview = adw_toolbar_view_new();
     GtkWidget *header = adw_header_bar_new();
@@ -473,7 +550,8 @@ static GtkWidget *build_git_dialog_content(SilktexWindow *self)
 
     self->git_repo_label = GTK_LABEL(gtk_label_new(""));
     gtk_label_set_xalign(self->git_repo_label, 0.0);
-    gtk_label_set_ellipsize(self->git_repo_label, PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_wrap(self->git_repo_label, TRUE);
+    gtk_label_set_wrap_mode(self->git_repo_label, PANGO_WRAP_WORD_CHAR);
     gtk_widget_add_css_class(GTK_WIDGET(self->git_repo_label), "dim-label");
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(self->git_repo_label));
 
@@ -489,12 +567,16 @@ static GtkWidget *build_git_dialog_content(SilktexWindow *self)
     GtkWidget *commit_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     self->git_commit_message = GTK_EDITABLE(gtk_entry_new());
     gtk_entry_set_placeholder_text(GTK_ENTRY(self->git_commit_message), _("Commit message"));
+    gtk_entry_set_activates_default(GTK_ENTRY(self->git_commit_message), TRUE);
     gtk_widget_set_hexpand(GTK_WIDGET(self->git_commit_message), TRUE);
+    g_signal_connect(self->git_commit_message, "changed", G_CALLBACK(on_git_commit_message_changed),
+                     self);
     gtk_box_append(GTK_BOX(commit_box), GTK_WIDGET(self->git_commit_message));
 
     GtkWidget *commit = gtk_button_new_with_label(_("Commit"));
     gtk_widget_add_css_class(commit, "suggested-action");
     g_signal_connect(commit, "clicked", G_CALLBACK(on_git_dialog_commit_clicked), self);
+    adw_dialog_set_default_widget(dialog, commit);
     gtk_box_append(GTK_BOX(commit_box), commit);
     gtk_box_append(GTK_BOX(box), commit_box);
 
@@ -516,7 +598,7 @@ static void show_git_dialog(SilktexWindow *self)
     adw_dialog_set_title(dialog, _("Git Status"));
     adw_dialog_set_content_width(dialog, 680);
     adw_dialog_set_content_height(dialog, 520);
-    adw_dialog_set_child(dialog, build_git_dialog_content(self));
+    adw_dialog_set_child(dialog, build_git_dialog_content(self, dialog));
     g_signal_connect(dialog, "closed", G_CALLBACK(on_git_dialog_closed), self);
 
     self->git_dialog = dialog;
@@ -548,6 +630,7 @@ static void action_git_commit(GSimpleAction *a, GVariant *p, gpointer ud)
     (void)p;
     SilktexWindow *self = SILKTEX_WINDOW(ud);
     show_git_dialog(self);
+    silktex_window_git_refresh_state(self);
     if (self->git_commit_message == NULL) return;
     GtkWidget *entry = GTK_WIDGET(self->git_commit_message);
     if (gtk_widget_get_mapped(entry))

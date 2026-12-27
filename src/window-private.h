@@ -87,7 +87,8 @@ struct _SilktexWindow {
     guint compile_timer_id;
     guint autosave_timer_id;
     gboolean auto_compile;
-    gboolean is_fullscreen;
+    gboolean close_pending; /* the unsaved-changes dialog or its saves are running */
+    guint inhibit_cookie;
     gboolean preview_narrow;
     gboolean preview_auto_collapsed;
 
@@ -115,6 +116,9 @@ void silktex_window_restart_autosave_timer(SilktexWindow *self);
 void silktex_window_apply_editor_paned_half_split(SilktexWindow *self);
 
 GtkWidget *silktex_window_create_editor_page(SilktexWindow *self, SilktexEditor *editor);
+
+/* Re-read every open file that changed on disk and has no unsaved edits (e.g. after git pull). */
+void silktex_window_reload_unmodified(SilktexWindow *self);
 
 void silktex_window_on_prefs_apply(gpointer user_data);
 

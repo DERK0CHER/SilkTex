@@ -23,8 +23,12 @@ void silktex_editor_set_filename(SilktexEditor *self, const char *filename);
 const char *silktex_editor_get_filename(SilktexEditor *self);
 char *silktex_editor_get_basename(SilktexEditor *self);
 
-void silktex_editor_load_file(SilktexEditor *self, GFile *file);
+/* Returns FALSE and leaves the editor untouched if the file cannot be read or is not UTF-8. */
+gboolean silktex_editor_load_file(SilktexEditor *self, GFile *file, GError **error);
+/* Fails with G_IO_ERROR_WRONG_ETAG if the file changed on disk since it was loaded or saved. */
 gboolean silktex_editor_save_file(SilktexEditor *self, GFile *file, GError **error);
+/* Let the next save overwrite whatever is on disk. */
+void silktex_editor_ignore_disk_changes(SilktexEditor *self);
 
 void silktex_editor_set_text(SilktexEditor *self, const char *text, gssize len);
 char *silktex_editor_get_text(SilktexEditor *self);
@@ -52,9 +56,10 @@ void silktex_editor_apply_textstyle(SilktexEditor *self, const char *style_type)
 
 void silktex_editor_insert_package(SilktexEditor *self, const char *package, const char *options);
 
-void silktex_editor_search(SilktexEditor *self, const char *term, gboolean backwards,
-                           gboolean whole_word, gboolean match_case);
-void silktex_editor_search_next(SilktexEditor *self, gboolean backwards);
+/* Both return whether a match was selected; the search wraps around. */
+gboolean silktex_editor_search(SilktexEditor *self, const char *term, gboolean backwards,
+                               gboolean whole_word, gboolean match_case);
+gboolean silktex_editor_search_next(SilktexEditor *self, gboolean backwards);
 void silktex_editor_replace(SilktexEditor *self, const char *term, const char *replacement,
                             gboolean backwards, gboolean whole_word, gboolean match_case);
 void silktex_editor_replace_all(SilktexEditor *self, const char *term, const char *replacement,

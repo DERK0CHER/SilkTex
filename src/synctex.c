@@ -175,6 +175,29 @@ gboolean silktex_synctex_forward(SilktexEditor *editor, SilktexPreview *preview,
     return TRUE;
 }
 
+/* The clicked text may come from an \input file, whose line numbers mean nothing in @editor. */
+static gboolean output_names_editor_file(const char *output, SilktexEditor *editor)
+{
+    const char *input = strstr(output, "\nInput:");
+    if (!input) return TRUE;
+    input += strlen("\nInput:");
+    g_autofree char *path = g_strndup(input, strcspn(input, "\r\n"));
+
+    /* The work file's name is unique; its directory may be spelled differently. */
+    const char *workfile = silktex_editor_get_workfile(editor);
+    if (workfile) {
+        g_autofree char *input_name = g_path_get_basename(path);
+        g_autofree char *work_name = g_path_get_basename(workfile);
+        if (strcmp(input_name, work_name) == 0) return TRUE;
+    }
+
+    const char *filename = silktex_editor_get_filename(editor);
+    if (!filename) return FALSE;
+    g_autofree char *source_dir = g_path_get_dirname(filename);
+    g_autofree char *canonical = g_canonicalize_filename(path, source_dir);
+    return strcmp(canonical, filename) == 0;
+}
+
 gboolean silktex_synctex_inverse(SilktexEditor *editor, const char *pdf_path, int page, double x,
                                  double y)
 {
@@ -191,6 +214,7 @@ gboolean silktex_synctex_inverse(SilktexEditor *editor, const char *pdf_path, in
 
     int line = 0;
     if (!parse_int_field(out, "\nLine:", &line) || line < 1) return FALSE;
+    if (!output_names_editor_file(out, editor)) return FALSE;
 
     silktex_editor_goto_line(editor, line - 1);
     return TRUE;

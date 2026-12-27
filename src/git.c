@@ -5,6 +5,7 @@
  */
 
 #include "git.h"
+#include "i18n.h"
 #include <glib/gstdio.h>
 
 static void silktex_git_file_free(gpointer data)
@@ -39,8 +40,10 @@ static gboolean run_git(const char *cwd, const char *const argv[], char **output
     if (!g_spawn_check_wait_status(exit_status, error)) {
         /* e.g. "nothing to commit" is reported on stdout, not stderr */
         char *detail = (stderr_buf != NULL && *stderr_buf != '\0') ? stderr_buf : stdout_buf;
-        if (error != NULL && *error != NULL && detail != NULL && *detail != '\0') {
-            g_prefix_error(error, "%s: ", g_strstrip(detail));
+        if (error != NULL && *error != NULL && detail != NULL && *g_strstrip(detail) != '\0') {
+            /* Git's own explanation, without GLib's "Child process exited with code N". */
+            g_free((*error)->message);
+            (*error)->message = g_utf8_make_valid(detail, -1);
         }
         return FALSE;
     }
@@ -67,7 +70,8 @@ static char *discover_root(const char *path, GError **error)
 {
     g_autofree char *cwd = path_to_workdir(path);
     if (cwd == NULL) {
-        g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Save the file before using Git");
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+                            _("Save the file before using Git"));
         return NULL;
     }
 
@@ -120,7 +124,7 @@ static void add_status_file(SilktexGitStatus *status, const char *line)
 SilktexGitStatus *silktex_git_status_load(const char *path, GError **error)
 {
     if (!silktex_git_is_available()) {
-        g_set_error(error, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT, "git is not installed");
+        g_set_error_literal(error, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT, _("git is not installed"));
         return NULL;
     }
 

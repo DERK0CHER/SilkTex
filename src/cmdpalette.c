@@ -21,6 +21,7 @@ typedef struct {
 typedef struct {
     AdwDialog  *dialog;
     GtkWidget  *window;
+    GtkWidget  *list_scroll;
     GtkListBox *list;
     GtkLabel   *preview_glyph;
     GtkWidget  *preview_glyph_box;
@@ -38,8 +39,9 @@ static const CmdEntry CMD_ENTRIES[] = {
     {N_("Open File…"),             "win.open",             "Ctrl+O",       NULL, NULL, NULL},
     {N_("Save"),                   "win.save",             "Ctrl+S",       NULL, NULL, NULL},
     {N_("Save As…"),               "win.save-as",          "Ctrl+Shift+S", NULL, NULL, NULL},
+    {N_("Close Tab"),              "win.close-tab",        "Ctrl+W",       NULL, NULL, NULL},
     {N_("Compile"),                "win.compile",          "Ctrl+Enter",   NULL, NULL,
-        N_("Run pdflatex on the current document")},
+        N_("Create the PDF from the current document")},
     {N_("Undo"),                   "win.undo",             "Ctrl+Z",       NULL, NULL, NULL},
     {N_("Redo"),                   "win.redo",             "Ctrl+Shift+Z", NULL, NULL, NULL},
     {N_("Bold"),                   "win.bold",             "Ctrl+B",       NULL, NULL, NULL},
@@ -47,8 +49,8 @@ static const CmdEntry CMD_ENTRIES[] = {
     {N_("Underline"),              "win.underline",        "Ctrl+U",       NULL, NULL, NULL},
     {N_("Find"),                   "win.find",             "Ctrl+Shift+F", NULL, NULL, NULL},
     {N_("Find and Replace"),       "win.find-replace",     "Ctrl+F",       NULL, NULL, NULL},
-    {N_("Forward Sync"),           "win.forward-sync",     "Ctrl+Alt+F",   NULL, NULL,
-        N_("Jump to cursor position in the PDF preview")},
+    {N_("Show Cursor in Preview"), "win.forward-sync",     "Ctrl+Alt+F",   NULL, "forward sync synctex",
+        N_("Jump to the cursor position in the PDF preview")},
     {N_("Editor Zoom In"),         "win.editor-zoom-in",   "Ctrl++",       NULL, NULL, NULL},
     {N_("Editor Zoom Out"),        "win.editor-zoom-out",  "Ctrl+-",       NULL, NULL, NULL},
     {N_("Editor Zoom Reset"),      "win.editor-zoom-reset","Ctrl+Shift+0", NULL, NULL, NULL},
@@ -68,7 +70,7 @@ static const CmdEntry CMD_ENTRIES[] = {
         N_("Open this palette to search commands and symbols")},
     {N_("Run BibTeX"),             "win.run-bibtex",       NULL,           NULL, NULL, NULL},
     {N_("Run MakeIndex"),          "win.run-makeindex",    NULL,           NULL, NULL, NULL},
-    {N_("Cleanup Auxiliary Files"),"win.cleanup",          NULL,           NULL, NULL, NULL},
+    {N_("Clean Up Build Files"),   "win.cleanup",          NULL,           NULL, "auxiliary cleanup", NULL},
     {N_("Document Statistics"),    "win.stats",            NULL,           NULL, NULL, NULL},
     {N_("Open PDF Externally"),    "win.open-pdf-external",NULL,           NULL, NULL, NULL},
     {N_("Insert Image…"),          "win.insert-image",     NULL,           NULL, NULL, NULL},
@@ -280,10 +282,13 @@ static void update_preview(GtkListBoxRow *row, PaletteCtx *ctx)
     if (show_glyph) {
         gtk_label_set_text(ctx->preview_glyph, shortcut);
         /* Large style for Unicode glyphs, smaller for keyboard shortcuts */
-        if (cat == CAT_LATEX)
-            gtk_widget_add_css_class(GTK_WIDGET(ctx->preview_glyph), "title-2");
-        else
-            gtk_widget_remove_css_class(GTK_WIDGET(ctx->preview_glyph), "title-2");
+        if (cat == CAT_LATEX) {
+            gtk_widget_remove_css_class(GTK_WIDGET(ctx->preview_glyph), "title-4");
+            gtk_widget_add_css_class(GTK_WIDGET(ctx->preview_glyph), "title-1");
+        } else {
+            gtk_widget_remove_css_class(GTK_WIDGET(ctx->preview_glyph), "title-1");
+            gtk_widget_add_css_class(GTK_WIDGET(ctx->preview_glyph), "title-4");
+        }
     }
 
     /* Title */
@@ -313,6 +318,7 @@ static gboolean fire_deferred_action(gpointer user_data)
         gtk_widget_activate_action(d->window, d->action, "s", d->param);
     else
         gtk_widget_activate_action(d->window, d->action, NULL);
+    g_object_unref(d->window);
     g_free(d->action);
     g_free(d->param);
     g_free(d);
@@ -330,7 +336,7 @@ static void activate_selected(PaletteCtx *ctx, gboolean keep_open)
     /* Copy strings — the row (and its data) is owned by the dialog and
      * may be freed during the close animation. */
     DeferredAction *d = g_new(DeferredAction, 1);
-    d->window = ctx->window;
+    d->window = g_object_ref(ctx->window);
     d->action = g_strdup(action);
     d->param  = g_strdup(param); /* g_strdup(NULL) → NULL */
 
@@ -340,6 +346,20 @@ static void activate_selected(PaletteCtx *ctx, gboolean keep_open)
      * releasing focus before the action returns it to the editor — prevents
      * GTK active-state accounting warnings up the widget tree. */
     g_idle_add(fire_deferred_action, d);
+}
+
+/* The focus stays in the search entry, so the list does not follow the selection by itself. */
+static void scroll_to_row(PaletteCtx *ctx, GtkListBoxRow *row)
+{
+    GtkWidget *list = GTK_WIDGET(ctx->list);
+    graphene_rect_t row_box, list_box; /* list_box starts above the list's padding */
+    if (!gtk_widget_compute_bounds(GTK_WIDGET(row), list, &row_box) ||
+        !gtk_widget_compute_bounds(list, list, &list_box))
+        return;
+    double y = row_box.origin.y - list_box.origin.y;
+    gtk_adjustment_clamp_page(
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(ctx->list_scroll)), y,
+        y + row_box.size.height);
 }
 
 /* ── Callbacks ───────────────────────────────────────────────────────────── */
@@ -388,7 +408,9 @@ static void on_row_activated(GtkListBox *list, GtkListBoxRow *row, gpointer user
 static void on_row_selected(GtkListBox *list, GtkListBoxRow *row, gpointer user_data)
 {
     (void)list;
-    update_preview(row, (PaletteCtx *)user_data);
+    /* NULL also arrives while the dialog is destroyed and the preview is already gone;
+     * on_search_changed() clears the preview itself. */
+    if (row) update_preview(row, (PaletteCtx *)user_data);
 }
 
 static gboolean on_search_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint keycode,
@@ -416,6 +438,7 @@ static gboolean on_search_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
             if (!next) break;
             if (gtk_widget_get_child_visible(GTK_WIDGET(next))) {
                 gtk_list_box_select_row(ctx->list, next);
+                scroll_to_row(ctx, next);
                 break;
             }
         }
@@ -429,6 +452,7 @@ static gboolean on_search_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
             if (!prev) break;
             if (gtk_widget_get_child_visible(GTK_WIDGET(prev))) {
                 gtk_list_box_select_row(ctx->list, prev);
+                scroll_to_row(ctx, prev);
                 break;
             }
         }
@@ -519,6 +543,10 @@ void silktex_cmd_palette_show(GtkWidget *window)
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_SINGLE);
     gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(list), FALSE);
     gtk_widget_add_css_class(list, "navigation-sidebar");
+    GtkWidget *no_results = gtk_label_new(_("No Results"));
+    gtk_widget_set_margin_top(no_results, 24);
+    gtk_widget_add_css_class(no_results, "dim-label");
+    gtk_list_box_set_placeholder(GTK_LIST_BOX(list), no_results);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
     gtk_box_append(GTK_BOX(hbox), scroll);
 
@@ -554,7 +582,7 @@ void silktex_cmd_palette_show(GtkWidget *window)
     GtkWidget *glyph_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_halign(glyph_box, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(glyph_box, "card");
-    gtk_widget_set_size_request(glyph_box, 52, 40);
+    gtk_widget_set_size_request(glyph_box, 72, 72);
     gtk_widget_set_margin_bottom(glyph_box, 4);
     gtk_box_append(GTK_BOX(preview_content), glyph_box);
 
@@ -562,7 +590,9 @@ void silktex_cmd_palette_show(GtkWidget *window)
     gtk_widget_set_halign(preview_glyph, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(preview_glyph, GTK_ALIGN_CENTER);
     gtk_widget_set_vexpand(GTK_WIDGET(preview_glyph), TRUE);
-    gtk_widget_add_css_class(preview_glyph, "title-2");
+    gtk_widget_set_vexpand(glyph_box, FALSE); /* do not inherit it from the glyph */
+    gtk_widget_set_margin_start(preview_glyph, 12);
+    gtk_widget_set_margin_end(preview_glyph, 12);
     gtk_box_append(GTK_BOX(glyph_box), preview_glyph);
 
     /* Title label */
@@ -589,7 +619,7 @@ void silktex_cmd_palette_show(GtkWidget *window)
     GtkWidget *code_scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(code_scroll),
                                    GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_vexpand(code_scroll, TRUE);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(code_scroll), TRUE);
     gtk_box_append(GTK_BOX(code_card), code_scroll);
 
     GtkWidget *preview_code = gtk_label_new("");
@@ -608,6 +638,7 @@ void silktex_cmd_palette_show(GtkWidget *window)
     PaletteCtx *ctx = g_new(PaletteCtx, 1);
     ctx->dialog             = dialog;
     ctx->window             = window;
+    ctx->list_scroll        = scroll;
     ctx->list               = GTK_LIST_BOX(list);
     ctx->preview_glyph      = GTK_LABEL(preview_glyph);
     ctx->preview_glyph_box  = glyph_box;

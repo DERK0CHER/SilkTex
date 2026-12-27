@@ -10,32 +10,36 @@
  *   C → node
  *     {"cmd":"create_session","doc_id":"<uuid>","content":"<tex>"}
  *     {"cmd":"join_session","doc_id":"<uuid>","session_id":"<id>"}
- *     {"cmd":"op","doc_id":"<uuid>","retain":<n>,"insert":"<s>"}
- *     {"cmd":"op","doc_id":"<uuid>","retain":<n>,"delete":<n>}
+ *     {"cmd":"op","doc_id":"<uuid>","seen":<n>,"retain":<n>,"insert":"<s>"}
+ *     {"cmd":"op","doc_id":"<uuid>","seen":<n>,"retain":<n>,"delete":<n>}
  *     {"cmd":"set_name","name":"<display name>"}
  *     {"cmd":"cursor","doc_id":"<uuid>","offset":<n>}
  *     {"cmd":"shutdown"}
  *
  *   node → C
  *     {"event":"session_ready","doc_id":"...","session_id":"<id>"}
- *     {"event":"remote_op","doc_id":"...","retain":<n>,"insert":"<s>","base_seq":<n>}
- *     {"event":"remote_op","doc_id":"...","retain":<n>,"delete":<n>,"base_seq":<n>}
+ *     {"event":"remote_op","doc_id":"...","seq":<n>,"base_seq":<n>,
+ *      "retain":<n>,"delete":<n>,"insert":"<s>"}
  *     {"event":"snapshot","doc_id":"...","content":"<tex>"}
  *     {"event":"peer_count","doc_id":"...","count":<n>}
  *     {"event":"remote_cursor","doc_id":"...","peer_id":"...","offset":<n>}
  *     {"event":"peer_name","peer_id":"...","name":"<display name>"}
- *     {"event":"error","msg":"<text>"}
+ *     {"event":"peer_left","peer_id":"..."}
+ *     {"event":"host_left","doc_id":"..."}
+ *     {"event":"error","code":"<see error_text()>","msg":"<text>"}
  *
- * Convergence: every op we send carries an implicit sequence number (1, 2, …)
- * and stays queued in C.pending until the node confirms it folded the op into
- * its document. That confirmation is "base_seq" on a remote op: the number of
- * our own ops the node had already applied when it computed that op's offsets.
- * Anything still queued is an edit the remote offsets do not know about, so a
- * remote op is transformed past each remaining queue entry before it touches
- * the buffer (see silktex_collab_transform_op).
+ * Convergence: the node holds the authoritative CRDT, the buffer is a copy of
+ * it, and the two talk over a pipe with ops under way in both directions. Each
+ * side therefore says which state its offsets refer to:
+ *   · "seen" on our ops is the "seq" of the last remote op in the buffer, so
+ *     the node applies our offsets to the version we were looking at;
+ *   · "base_seq" on a remote op is the number of our ops the node had applied.
+ *     If we have sent more than that, the offsets do not fit the buffer and we
+ *     skip the op: the node answers our newer op with one that includes it.
  */
 
 #include "collab.h"
+#include "editor-view.h"
 #include "window-private.h"
 #include "i18n.h"
 #include <gio/gio.h>
@@ -54,17 +58,21 @@
 /* Peer cursor color palette                                           */
 /* ------------------------------------------------------------------ */
 
+/* Gruvbox, like the default editor styles. These tones work on light and dark. */
 #define PEER_COLORS_N 8
 static const char *PEER_COLORS[PEER_COLORS_N] = {
-    "#3584e4",  /* GNOME Blue   */
-    "#e66100",  /* GNOME Orange */
-    "#2ec27e",  /* GNOME Green  */
-    "#9141ac",  /* GNOME Purple */
-    "#c64600",  /* GNOME Brown  */
-    "#00a0c4",  /* GNOME Teal   */
-    "#f5c211",  /* GNOME Yellow */
-    "#ed333b",  /* GNOME Red    */
+    "#458588",  /* blue   */
+    "#d79921",  /* yellow */
+    "#b16286",  /* purple */
+    "#689d6a",  /* aqua   */
+    "#cc241d",  /* red    */
+    "#98971a",  /* green  */
+    "#d65d0e",  /* orange */
+    "#928374",  /* gray   */
 };
+
+/* People shown in the header bar; the others are only counted. */
+#define MAX_AVATARS 3
 
 /* ------------------------------------------------------------------ */
 /* Per-peer state                                                      */
@@ -73,15 +81,13 @@ static const char *PEER_COLORS[PEER_COLORS_N] = {
 typedef struct {
     char        *peer_id;
     char        *name;          /* display name, or NULL if unknown */
+    int          number;        /* in the order of arrival          */
     int          color_idx;     /* index into PEER_COLORS           */
-    GtkTextTag  *tag;           /* background highlight tag in C.buf (not owned) */
-    int          last_offset;   /* last cursor offset, -1 if none   */
 } PeerState;
 
 static void peer_state_free(gpointer data)
 {
     PeerState *ps = data;
-    /* tag is owned by the buffer's tag table; don't unref it here */
     g_free(ps->peer_id);
     g_free(ps->name);
     g_free(ps);
@@ -112,11 +118,11 @@ typedef struct {
     int               peer_count;
 
     GHashTable       *peers;           /* peer_id → PeerState*              */
-    int               next_color_idx;  /* round-robin color assignment      */
+    int               next_number;     /* for the next new peer             */
     guint             cursor_debounce; /* GSource ID for cursor broadcast   */
 
     guint64           local_seq;       /* ops sent so far this session      */
-    GQueue           *pending;         /* PendingOp*, oldest first          */
+    guint64           remote_seq;      /* seq of the last remote op applied */
 
     /* Window the collab UI lives in (weak — owns the tab view we annotate). */
     SilktexWindow *window;
@@ -124,12 +130,15 @@ typedef struct {
     /* Header-bar button UI */
     GtkStack    *icon_stack;
     GtkSpinner  *btn_spinner;
-    GtkLabel    *peers_badge;
+    GtkBox      *avatars;              /* the first few people              */
+    GtkLabel    *peers_badge;          /* "+2" for those without an avatar   */
 
     /* Popover UI */
     GtkEntry    *name_entry;           /* "Your name" field                 */
     GtkLabel    *status_label;
     GtkSpinner  *status_spinner;
+    GtkBox      *people;               /* a row for everybody else          */
+    GtkWidget   *people_scroller;
     GtkRevealer *id_revealer;
     GtkEntry    *session_id_entry;
     GtkRevealer *join_revealer;
@@ -147,6 +156,8 @@ static Collab C; /* zero-initialized */
 static void schedule_read(void);
 static void collab_update_ui(void);
 static void collab_send_name(void);
+static void collab_bind_editor(SilktexEditor *editor);
+static void do_leave_session(void);
 static void collab_update_tab_indicator(gboolean active);
 
 /* ------------------------------------------------------------------ */
@@ -170,7 +181,7 @@ static void collab_update_tab_indicator(gboolean active)
                 _("This document is in a collaboration session"));
         } else if (adw_tab_page_get_indicator_icon(page)) {
             adw_tab_page_set_indicator_icon(page, NULL);
-            adw_tab_page_set_indicator_tooltip(page, NULL);
+            adw_tab_page_set_indicator_tooltip(page, "");
         }
     }
 }
@@ -188,109 +199,41 @@ static PeerState *get_or_create_peer(const char *peer_id)
     if (!ps) {
         ps             = g_new0(PeerState, 1);
         ps->peer_id    = g_strdup(peer_id);
-        ps->color_idx  = C.next_color_idx++ % PEER_COLORS_N;
-        ps->last_offset = -1;
+        ps->number     = C.next_number++;
+        ps->color_idx  = ps->number % PEER_COLORS_N;
         g_hash_table_insert(C.peers, g_strdup(peer_id), ps);
     }
     return ps;
 }
 
-static void ensure_peer_tag(PeerState *ps)
-{
-    if (ps->tag || !C.buf) return;
-
-    g_autofree char *tag_name = g_strdup_printf("collab-cursor-%s", ps->peer_id);
-    GtkTextTagTable *tbl = gtk_text_buffer_get_tag_table(C.buf);
-    ps->tag = gtk_text_tag_table_lookup(tbl, tag_name);
-    if (!ps->tag)
-        ps->tag = gtk_text_buffer_create_tag(C.buf, tag_name,
-                      "background", PEER_COLORS[ps->color_idx],
-                      NULL);
-}
-
+/* offset < 0: only the name changed. */
 static void update_peer_cursor(PeerState *ps, int offset)
 {
-    if (!C.buf || offset < 0) return;
-
-    ensure_peer_tag(ps);
-    if (!ps->tag) return;
-
-    /* Remove highlight from the previous cursor position. */
-    if (ps->last_offset >= 0) {
-        GtkTextIter s, e;
-        gtk_text_buffer_get_iter_at_offset(C.buf, &s, ps->last_offset);
-        e = s;
-        if (!gtk_text_iter_is_end(&e)) gtk_text_iter_forward_char(&e);
-        gtk_text_buffer_remove_tag(C.buf, ps->tag, &s, &e);
-    }
-
-    ps->last_offset = offset;
-
-    /* Apply highlight to the character at the new cursor position. */
-    GtkTextIter s, e;
-    gtk_text_buffer_get_iter_at_offset(C.buf, &s, offset);
-    e = s;
-    if (!gtk_text_iter_is_end(&e)) {
-        gtk_text_iter_forward_char(&e);
-        gtk_text_buffer_apply_tag(C.buf, ps->tag, &s, &e);
-    }
+    if (!C.editor) return;
+    silktex_editor_view_set_peer(SILKTEX_EDITOR_VIEW(silktex_editor_get_view(C.editor)),
+                                 ps->peer_id, ps->name, PEER_COLORS[ps->color_idx], offset);
 }
 
-/* Remove all peer cursor highlights and reset peer table. */
+/* Remove all peer cursors and reset the peer table. */
 static void clear_all_peer_cursors(void)
 {
     if (!C.peers) return;
 
-    if (C.buf) {
-        GtkTextIter start, end;
-        gtk_text_buffer_get_bounds(C.buf, &start, &end);
-        GHashTableIter it;
-        gpointer k, v;
-        g_hash_table_iter_init(&it, C.peers);
-        while (g_hash_table_iter_next(&it, &k, &v)) {
-            PeerState *ps = v;
-            if (ps->tag)
-                gtk_text_buffer_remove_tag(C.buf, ps->tag, &start, &end);
-        }
-    }
+    if (C.editor)
+        silktex_editor_view_remove_all_peers(
+            SILKTEX_EDITOR_VIEW(silktex_editor_get_view(C.editor)));
     g_hash_table_remove_all(C.peers);
-    C.next_color_idx = 0;
-}
-
-/* Invalidate tag pointers when the active editor (and thus buffer) changes. */
-static void invalidate_peer_tags(void)
-{
-    if (!C.peers) return;
-    GHashTableIter it;
-    gpointer k, v;
-    g_hash_table_iter_init(&it, C.peers);
-    while (g_hash_table_iter_next(&it, &k, &v)) {
-        PeerState *ps = v;
-        ps->tag         = NULL;
-        ps->last_offset = -1;
-    }
+    C.next_number = 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Unacknowledged local ops + operational transform                    */
+/* Operational transform                                               */
 /* ------------------------------------------------------------------ */
 
 /* Offsets are character counts in a text buffer, so they are nowhere near
  * G_MAXINT; clamping to a quarter of it keeps every intermediate sum below
  * the overflow point without ever touching a realistic value. */
 #define COLLAB_OFFSET_MAX (G_MAXINT / 4)
-
-/* A healthy node acknowledges through base_seq on every remote op, so the
- * queue stays a handful of entries deep. The cap only bites if the node
- * wedges: we then drop the oldest entries rather than grow without bound. */
-#define COLLAB_PENDING_MAX 4096
-
-typedef struct {
-    guint64 seq;
-    int     retain;
-    int     insert_len;  /* characters, not bytes */
-    int     delete_len;
-} PendingOp;
 
 static int collab_clamp_offset(int v)
 {
@@ -359,46 +302,6 @@ gboolean silktex_collab_transform_op(int *r_retain, int *r_delete,
     return keep_insert;
 }
 
-/* Forget everything we sent: called whenever the session (and with it the
- * node's counter) restarts. */
-static void collab_reset_pending(void)
-{
-    if (C.pending) {
-        g_queue_free_full(C.pending, g_free);
-        C.pending = NULL;
-    }
-    C.local_seq = 0;
-}
-
-static void collab_queue_local_op(int retain, int insert_len, int delete_len)
-{
-    if (!C.pending) C.pending = g_queue_new();
-
-    PendingOp *p   = g_new0(PendingOp, 1);
-    p->seq         = C.local_seq;
-    p->retain      = retain;
-    p->insert_len  = insert_len;
-    p->delete_len  = delete_len;
-    g_queue_push_tail(C.pending, p);
-
-    while (C.pending->length > COLLAB_PENDING_MAX) {
-        g_warning_once("collab: node is not acknowledging ops; dropping the "
-                       "oldest unacknowledged edits");
-        g_free(g_queue_pop_head(C.pending));
-    }
-}
-
-/* Drop the ops the node has already folded into the state it diffed against. */
-static void collab_ack_through(guint64 base_seq)
-{
-    if (!C.pending) return;
-    while (C.pending->head) {
-        PendingOp *p = C.pending->head->data;
-        if (p->seq > base_seq) break;
-        g_free(g_queue_pop_head(C.pending));
-    }
-}
-
 /* ------------------------------------------------------------------ */
 /* Sending                                                             */
 /* ------------------------------------------------------------------ */
@@ -431,6 +334,8 @@ static void collab_send_op(int retain, const char *insert, int delete_count)
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "cmd");   json_builder_add_string_value(b, "op");
     json_builder_set_member_name(b, "doc_id"); json_builder_add_string_value(b, C.doc_id);
+    json_builder_set_member_name(b, "seen");
+    json_builder_add_int_value(b, (gint64)C.remote_seq);
     json_builder_set_member_name(b, "retain"); json_builder_add_int_value(b, retain);
     if (insert) {
         json_builder_set_member_name(b, "insert");
@@ -450,12 +355,7 @@ static void collab_send_op(int retain, const char *insert, int delete_count)
     g_object_unref(gen);
     g_object_unref(b);
 
-    /* The node numbers the ops it receives in the same order; remember this
-     * one until a remote op's base_seq says it has been folded in. */
-    C.local_seq++;
-    collab_queue_local_op(retain,
-                          insert ? (int)g_utf8_strlen(insert, -1) : 0,
-                          delete_count > 0 ? delete_count : 0);
+    C.local_seq++; /* the node counts the ops it receives the same way */
 }
 
 static void collab_send_name(void)
@@ -508,6 +408,12 @@ static gboolean send_cursor_debounced(gpointer ud)
     return G_SOURCE_REMOVE;
 }
 
+/* At most every 80 ms, also while somebody types without a pause. */
+static void schedule_cursor(void)
+{
+    if (!C.cursor_debounce) C.cursor_debounce = g_timeout_add(80, send_cursor_debounced, NULL);
+}
+
 /* ------------------------------------------------------------------ */
 /* Applying remote ops to the local buffer                             */
 /* ------------------------------------------------------------------ */
@@ -547,6 +453,40 @@ static void apply_remote_op(int retain, const char *insert, int delete_count)
 /* Reading events from the node                                        */
 /* ------------------------------------------------------------------ */
 
+/* Report a problem where the user is looking: in the popover and as a toast. */
+static void collab_show_problem(const char *text)
+{
+    if (C.status_label) gtk_label_set_text(C.status_label, text);
+    if (C.window) silktex_window_show_toast(C.window, text);
+}
+
+/* Message for an error that ended the attempt to start or join a session,
+ * NULL for internal errors that do not concern the user. */
+static const char *error_text(const char *code)
+{
+    if (g_str_equal(code, "invalid_code"))
+        return _("This session code is not valid. Copy it again from the host.");
+    if (g_str_equal(code, "wrong_code"))
+        return _("The host did not accept this session code. Ask for a new one.");
+    if (g_str_equal(code, "full")) return _("This session is full.");
+    if (g_str_equal(code, "unreachable"))
+        return _("The host could not be reached. Is the session still running?");
+    if (g_str_equal(code, "create")) return _("The session could not be started.");
+    if (g_str_equal(code, "join")) return _("The session could not be joined.");
+    return NULL;
+}
+
+/* Joining replaces the whole text, so only a blank tab may be reused. */
+static SilktexEditor *collab_join_target(void)
+{
+    SilktexEditor *editor = silktex_window_get_active_editor(C.window);
+    if (editor && !silktex_editor_get_filename(editor) && !silktex_editor_get_modified(editor) &&
+        gtk_text_buffer_get_char_count(GTK_TEXT_BUFFER(silktex_editor_get_buffer(editor))) == 0)
+        return editor;
+    silktex_window_new_tab(C.window);
+    return silktex_window_get_active_editor(C.window);
+}
+
 static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
 {
     GError *err  = NULL;
@@ -564,16 +504,10 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
         if (err) g_warning("collab: node stream closed: %s", err->message);
         /* The node exited on its own: drop our handles so the next session
          * respawns it instead of writing into a dead pipe. */
-        g_clear_object(&C.cancel);
-        g_clear_object(&C.reader);
-        g_clear_object(&C.proc);
-        C.writer          = NULL;
-        C.session_pending = FALSE;
-        C.in_session      = FALSE;
-        C.peer_count      = 0;
-        collab_reset_pending();
-        clear_all_peer_cursors();
-        collab_update_ui();
+        gboolean lost = C.in_session || C.session_pending;
+        C.writer = NULL;
+        do_leave_session();
+        if (lost) collab_show_problem(_("Collaboration stopped unexpectedly. Your text is kept."));
         g_clear_error(&err);
         return;
     }
@@ -597,33 +531,22 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
         int         del    = json_object_has_member(obj, "delete")
                                  ? (int)json_object_get_int_member(obj, "delete") : 0;
 
-        if (json_object_has_member(obj, "base_seq")) {
-            gint64 base = json_object_get_int_member(obj, "base_seq");
-            collab_ack_through(base < 0 ? 0 : (guint64)base);
-        } else {
-            /* Node predates base_seq: it cannot tell us what it has folded in,
-             * so assume everything and fall back to the untransformed path. */
-            g_warning_once("collab: silktex-node does not report base_seq; "
-                           "concurrent edits may drift");
-            collab_ack_through(G_MAXUINT64);
-        }
+        gint64 seq  = json_object_has_member(obj, "seq")
+                          ? json_object_get_int_member(obj, "seq") : 0;
+        gint64 base = json_object_has_member(obj, "base_seq")
+                          ? json_object_get_int_member(obj, "base_seq") : -1;
 
-        /* Whatever is still queued is an edit the node had not seen when it
-         * computed these offsets — replay the remote op past each of them. */
-        if (C.pending) {
-            for (GList *l = C.pending->head; l; l = l->next) {
-                PendingOp *p = l->data;
-                if (!silktex_collab_transform_op(&retain, &del, p->retain,
-                                                 p->insert_len, p->delete_len))
-                    ins = NULL; /* insertion point was swallowed by a local delete */
-            }
+        /* See "Convergence" at the top of this file. */
+        if (collab_mirroring() && base == (gint64)C.local_seq) {
+            apply_remote_op(retain, ins, del);
+            C.remote_seq = (guint64)seq;
         }
-        apply_remote_op(retain, ins, del);
 
     } else if (g_str_equal(event, "snapshot")) {
         const char *content = json_object_has_member(obj, "content")
                                   ? json_object_get_string_member(obj, "content") : NULL;
-        if (content && C.editor) {
+        if (content && C.window && C.session_pending) {
+            collab_bind_editor(collab_join_target());
             GtkTextBuffer *buf = GTK_TEXT_BUFFER(silktex_editor_get_buffer(C.editor));
             C.applying = TRUE;
             /* Irreversible: an undo of the snapshot load would be echoed
@@ -632,6 +555,9 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
             silktex_editor_set_text(C.editor, content, -1);
             gtk_text_buffer_end_irreversible_action(buf);
             C.applying = FALSE;
+            /* From here on the buffer is shared: mirror edits right away. */
+            C.session_pending = FALSE;
+            C.in_session      = TRUE;
         }
 
     } else if (g_str_equal(event, "session_ready")) {
@@ -641,6 +567,7 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
         C.in_session      = TRUE;
         g_free(C.session_id);
         C.session_id = g_strdup(sid);
+        if (C.join_entry) gtk_editable_set_text(C.join_entry, "");
         collab_update_ui();
         /* Announce our display name to peers now that the session is established. */
         collab_send_name();
@@ -672,17 +599,44 @@ static void on_node_line(GObject *src, GAsyncResult *res, gpointer ud)
                                   ? json_object_get_string_member(obj, "name") : NULL;
         if (peer_id && name) {
             PeerState *ps = get_or_create_peer(peer_id);
+            /* Somebody new: they do not know yet where our cursor is. */
+            if (!ps->name) schedule_cursor();
             g_free(ps->name);
             ps->name = g_strdup(name);
+            update_peer_cursor(ps, -1);
             collab_update_ui();
         }
 
+    } else if (g_str_equal(event, "peer_left")) {
+        const char *peer_id = json_object_has_member(obj, "peer_id")
+                                  ? json_object_get_string_member(obj, "peer_id") : NULL;
+        PeerState *ps = peer_id && C.peers ? g_hash_table_lookup(C.peers, peer_id) : NULL;
+        if (ps) {
+            if (C.editor)
+                silktex_editor_view_remove_peer(
+                    SILKTEX_EDITOR_VIEW(silktex_editor_get_view(C.editor)), peer_id);
+            g_hash_table_remove(C.peers, peer_id);
+            collab_update_ui();
+        }
+
+    } else if (g_str_equal(event, "host_left")) {
+        if (C.in_session) {
+            do_leave_session();
+            collab_show_problem(_("The session has ended. Your copy stays open in this tab."));
+        }
+
     } else if (g_str_equal(event, "error")) {
-        const char *msg = json_object_has_member(obj, "msg")
-                              ? json_object_get_string_member(obj, "msg") : "?";
-        g_warning("silktex-node: %s", msg);
-        C.session_pending = FALSE;
-        collab_update_ui();
+        const char *msg  = json_object_has_member(obj, "msg")
+                               ? json_object_get_string_member(obj, "msg") : NULL;
+        const char *code = json_object_has_member(obj, "code")
+                               ? json_object_get_string_member(obj, "code") : NULL;
+        g_warning("silktex-node: %s", msg ? msg : "?");
+        const char *text = code ? error_text(code) : NULL;
+        if (text && C.session_pending) {
+            C.session_pending = FALSE;
+            collab_update_ui();
+            collab_show_problem(text);
+        }
     }
 
 done:
@@ -726,11 +680,7 @@ static void on_cursor_position_changed(GtkTextBuffer *buf, GParamSpec *pspec, gp
 {
     (void)buf; (void)pspec; (void)ud;
     if (!C.in_session || C.applying) return;
-    if (C.cursor_debounce) {
-        g_source_remove(C.cursor_debounce);
-        C.cursor_debounce = 0;
-    }
-    C.cursor_debounce = g_timeout_add(80, send_cursor_debounced, NULL);
+    schedule_cursor();
 }
 
 static void on_name_entry_changed(GtkEditable *entry, gpointer ud)
@@ -771,6 +721,7 @@ static gboolean collab_start_node(void)
     g_autofree char *node = find_node_binary();
     if (!node) {
         g_message("collab: silktex-node not found; collaboration disabled");
+        collab_show_problem(_("Collaboration is not available: silktex-node is not installed."));
         return FALSE;
     }
 
@@ -782,6 +733,7 @@ static gboolean collab_start_node(void)
                           &err);
     if (!proc) {
         g_warning("collab: failed to start silktex-node: %s", err->message);
+        collab_show_problem(_("Collaboration could not be started."));
         g_clear_error(&err);
         return FALSE;
     }
@@ -801,12 +753,19 @@ static gboolean collab_start_node(void)
 static void do_create_session(void)
 {
     if (C.in_session || C.session_pending) return;
-    if (!C.editor || !collab_start_node()) return;
+    SilktexEditor *editor = C.window ? silktex_window_get_active_editor(C.window) : NULL;
+    if (!editor) {
+        collab_show_problem(_("Open a document to share it."));
+        return;
+    }
+    if (!collab_start_node()) return;
+    collab_bind_editor(editor);
 
     C.session_pending = TRUE;
     C.hosting         = TRUE;
     C.peer_count      = 0;
-    collab_reset_pending();
+    C.local_seq       = 0;
+    C.remote_seq      = 0;
     clear_all_peer_cursors();
     collab_update_ui();
 
@@ -834,12 +793,13 @@ static void do_create_session(void)
 static void do_join_session(const char *session_id)
 {
     if (C.in_session || C.session_pending) return;
-    if (!collab_start_node() || !session_id || !*session_id) return;
+    if (!session_id || !*session_id || !collab_start_node()) return;
 
     C.session_pending = TRUE;
     C.hosting         = FALSE;
     C.peer_count      = 0;
-    collab_reset_pending();
+    C.local_seq       = 0;
+    C.remote_seq      = 0;
     clear_all_peer_cursors();
     collab_update_ui();
 
@@ -868,7 +828,10 @@ static void do_join_session(const char *session_id)
 
 static void do_leave_session(void)
 {
-    collab_send("{\"cmd\":\"shutdown\"}");
+    /* Still connecting: there is nobody to say goodbye to, and the node would
+     * only read the command after the attempt has timed out. */
+    if (C.proc && C.session_pending) g_subprocess_force_exit(C.proc);
+    else                             collab_send("{\"cmd\":\"shutdown\"}");
 
     if (C.cursor_debounce) {
         g_source_remove(C.cursor_debounce);
@@ -881,7 +844,8 @@ static void do_leave_session(void)
     g_clear_object(&C.proc);
     C.writer = NULL;
 
-    collab_reset_pending();
+    C.local_seq       = 0;
+    C.remote_seq      = 0;
     clear_all_peer_cursors();
 
     C.in_session      = FALSE;
@@ -896,116 +860,109 @@ static void do_leave_session(void)
 /* Popover UI update                                                   */
 /* ------------------------------------------------------------------ */
 
+static void set_spinning(GtkSpinner *spinner, gboolean spinning)
+{
+    if (!spinner) return;
+    gtk_widget_set_visible(GTK_WIDGET(spinner), spinning);
+    if (spinning) gtk_spinner_start(spinner);
+    else          gtk_spinner_stop(spinner);
+}
+
+/* The standard profile picture, in the colour of the person's cursor. */
+static GtkWidget *make_avatar(PeerState *ps, int size)
+{
+    g_autofree char *color_class = g_strdup_printf("collab-color-%d", ps->color_idx);
+    GtkWidget *avatar = adw_avatar_new(size, ps->name, FALSE);
+    gtk_widget_add_css_class(avatar, color_class);
+    return avatar;
+}
+
+static int by_arrival(gconstpointer a, gconstpointer b)
+{
+    return ((const PeerState *)a)->number - ((const PeerState *)b)->number;
+}
+
+static void remove_children(GtkBox *box)
+{
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(GTK_WIDGET(box)))) gtk_box_remove(box, child);
+}
+
+/* Shows who else is in the session and returns their number. C.peer_count is exact for the
+ * host only; a guest is connected just to the host and learns of the others by name. */
+static int collab_update_people(void)
+{
+    remove_children(C.avatars);
+    remove_children(C.people);
+    /* A box that is filled while hidden keeps its old size when it is shown again. */
+    gtk_widget_set_visible(GTK_WIDGET(C.avatars), TRUE);
+    gtk_widget_set_visible(C.people_scroller, TRUE);
+
+    int n_peers = C.in_session ? C.peer_count : 0;
+    int named = 0;
+    g_autoptr(GList) peers = C.in_session && C.peers ? g_hash_table_get_values(C.peers) : NULL;
+    peers = g_list_sort(peers, by_arrival);
+    n_peers = MAX(n_peers, (int)g_list_length(peers));
+    for (GList *l = peers; l; l = l->next) {
+        PeerState *ps = l->data;
+        if (!ps->name || !*ps->name) continue;
+        if (named++ < MAX_AVATARS) gtk_box_append(C.avatars, make_avatar(ps, 22));
+
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        GtkWidget *name = gtk_label_new(ps->name);
+        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+        gtk_box_append(GTK_BOX(row), make_avatar(ps, 32));
+        gtk_box_append(GTK_BOX(row), name);
+        gtk_box_append(C.people, row);
+    }
+    gtk_widget_set_visible(GTK_WIDGET(C.avatars), named > 0);
+    gtk_widget_set_visible(C.people_scroller, named > 0);
+
+    int hidden = n_peers - MIN(named, MAX_AVATARS);
+    g_autofree char *badge = g_strdup_printf("+%d", hidden);
+    gtk_label_set_text(C.peers_badge, badge);
+    gtk_widget_set_visible(GTK_WIDGET(C.peers_badge), hidden > 0);
+    return n_peers;
+}
+
 static void collab_update_ui(void)
 {
-    collab_update_tab_indicator(C.in_session || C.session_pending);
+    collab_update_tab_indicator(collab_mirroring());
 
     if (!C.icon_stack) return;
 
-    if (C.in_session) {
-        gtk_stack_set_visible_child_name(C.icon_stack, "online");
+    gboolean busy    = C.in_session || C.session_pending;
+    int      n_peers = collab_update_people();
+    g_autofree char *status = NULL;
+    if (C.in_session && n_peers == 0)
+        status = g_strdup(_("Waiting for others to join…"));
+    else if (C.in_session)
+        status = g_strdup_printf(g_dngettext(GETTEXT_PACKAGE, "Editing with %d other person",
+                                             "Editing with %d other people", (gulong)n_peers),
+                                 n_peers);
+    else if (C.session_pending)
+        status = g_strdup(C.hosting ? _("Starting session…") : _("Joining session…"));
+    else
+        status = g_strdup(_("Not in a collaboration session"));
 
-        gboolean waiting = (C.peer_count == 0);
+    gtk_stack_set_visible_child_name(C.icon_stack, busy ? "online" : "offline");
+    set_spinning(C.btn_spinner, C.session_pending);
+    set_spinning(C.status_spinner, C.session_pending);
 
-        if (C.btn_spinner) {
-            gtk_widget_set_visible(GTK_WIDGET(C.btn_spinner), waiting);
-            if (waiting) gtk_spinner_start(C.btn_spinner);
-            else         gtk_spinner_stop(C.btn_spinner);
-        }
-        if (C.peers_badge) {
-            if (C.peer_count > 0) {
-                g_autofree char *badge = g_strdup_printf("%d", C.peer_count);
-                gtk_label_set_text(C.peers_badge, badge);
-                gtk_widget_set_visible(GTK_WIDGET(C.peers_badge), TRUE);
-            } else {
-                gtk_widget_set_visible(GTK_WIDGET(C.peers_badge), FALSE);
-            }
-        }
+    gtk_label_set_text(C.status_label, status);
+    if (C.window)
+        gtk_widget_set_tooltip_text(GTK_WIDGET(C.window->btn_collab),
+                                    busy ? status : _("Collaboration"));
 
-        /* Build status string, optionally listing known peer names. */
-        g_autofree char *status = NULL;
-        if (waiting) {
-            status = g_strdup(_("Searching for peers on the network…"));
-        } else {
-            /* Collect known display names. */
-            GString *names = g_string_new(NULL);
-            if (C.peers) {
-                GHashTableIter it;
-                gpointer k, v;
-                g_hash_table_iter_init(&it, C.peers);
-                while (g_hash_table_iter_next(&it, &k, &v)) {
-                    PeerState *ps = v;
-                    if (ps->name) {
-                        if (names->len) g_string_append(names, ", ");
-                        g_string_append(names, ps->name);
-                    }
-                }
-            }
-            if (names->len) {
-                status = g_strdup_printf(
-                    C.peer_count == 1 ? _("%d peer: %s") : _("%d peers: %s"),
-                    C.peer_count, names->str);
-            } else {
-                status = g_strdup_printf(
-                    C.peer_count == 1 ? _("%d peer connected") : _("%d peers connected"),
-                    C.peer_count);
-            }
-            g_string_free(names, TRUE);
-        }
-        if (C.status_label)  gtk_label_set_text(C.status_label, status);
-        if (C.status_spinner) {
-            gtk_widget_set_visible(GTK_WIDGET(C.status_spinner), waiting);
-            if (waiting) gtk_spinner_start(C.status_spinner);
-            else         gtk_spinner_stop(C.status_spinner);
-        }
+    gtk_editable_set_text(GTK_EDITABLE(C.session_id_entry),
+                          C.in_session && C.session_id ? C.session_id : "");
+    gtk_button_set_label(C.primary_btn, C.session_pending ? _("Cancel")
+                                        : C.hosting       ? _("End Session")
+                                                          : _("Leave Session"));
 
-        if (C.session_id_entry)
-            gtk_editable_set_text(GTK_EDITABLE(C.session_id_entry),
-                                  C.session_id ? C.session_id : "");
-        if (C.primary_btn) gtk_button_set_label(C.primary_btn, _("Leave Session"));
-
-        gtk_revealer_set_reveal_child(C.id_revealer,    TRUE);
-        gtk_revealer_set_reveal_child(C.join_revealer,  FALSE);
-        gtk_revealer_set_reveal_child(C.leave_revealer, TRUE);
-
-    } else if (C.session_pending) {
-        gtk_stack_set_visible_child_name(C.icon_stack, "online");
-        if (C.peers_badge) gtk_widget_set_visible(GTK_WIDGET(C.peers_badge), FALSE);
-
-        if (C.btn_spinner) {
-            gtk_widget_set_visible(GTK_WIDGET(C.btn_spinner), TRUE);
-            gtk_spinner_start(C.btn_spinner);
-        }
-        if (C.status_spinner) {
-            gtk_widget_set_visible(GTK_WIDGET(C.status_spinner), TRUE);
-            gtk_spinner_start(C.status_spinner);
-        }
-        if (C.status_label) gtk_label_set_text(C.status_label, _("Starting collaboration session…"));
-        if (C.primary_btn)  gtk_button_set_label(C.primary_btn, _("Cancel"));
-
-        gtk_revealer_set_reveal_child(C.id_revealer,    FALSE);
-        gtk_revealer_set_reveal_child(C.join_revealer,  FALSE);
-        gtk_revealer_set_reveal_child(C.leave_revealer, TRUE);
-
-    } else {
-        gtk_stack_set_visible_child_name(C.icon_stack, "offline");
-        if (C.peers_badge) gtk_widget_set_visible(GTK_WIDGET(C.peers_badge), FALSE);
-        if (C.primary_btn) gtk_button_set_label(C.primary_btn, _("Leave Session"));
-
-        if (C.btn_spinner) {
-            gtk_spinner_stop(C.btn_spinner);
-            gtk_widget_set_visible(GTK_WIDGET(C.btn_spinner), FALSE);
-        }
-        if (C.status_spinner) {
-            gtk_spinner_stop(C.status_spinner);
-            gtk_widget_set_visible(GTK_WIDGET(C.status_spinner), FALSE);
-        }
-        if (C.status_label) gtk_label_set_text(C.status_label, _("Not in a collaboration session"));
-
-        gtk_revealer_set_reveal_child(C.id_revealer,    FALSE);
-        gtk_revealer_set_reveal_child(C.join_revealer,  TRUE);
-        gtk_revealer_set_reveal_child(C.leave_revealer, FALSE);
-    }
+    gtk_revealer_set_reveal_child(C.id_revealer,    C.in_session);
+    gtk_revealer_set_reveal_child(C.join_revealer,  !busy);
+    gtk_revealer_set_reveal_child(C.leave_revealer, busy);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1030,10 +987,13 @@ static void on_join_btn_clicked(GtkButton *btn, gpointer ud)
     if (!C.join_entry) return;
     g_autofree char *sid = g_strdup(gtk_editable_get_text(C.join_entry));
     if (sid) g_strstrip(sid); /* pasted codes often carry whitespace */
-    if (sid && *sid) {
-        do_join_session(sid);
-        gtk_editable_set_text(C.join_entry, "");
-    }
+    /* The entry is cleared once we are in, so a failed attempt can be retried. */
+    if (sid && *sid) do_join_session(sid);
+}
+
+static void on_join_entry_changed(GtkEditable *entry, gpointer join_btn)
+{
+    gtk_widget_set_sensitive(GTK_WIDGET(join_btn), *gtk_editable_get_text(entry) != '\0');
 }
 
 static void on_join_entry_activate(GtkEntry *entry, gpointer ud)
@@ -1050,6 +1010,46 @@ static void on_copy_btn_clicked(GtkButton *btn, gpointer ud)
     if (!code || !*code) return;
     GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
     gdk_clipboard_set_text(cb, code);
+    if (C.window) silktex_window_show_toast(C.window, _("Session code copied"));
+}
+
+/* Restart the spinner stopped by "closed" and drop an outdated error message. */
+static void on_popover_show(GtkWidget *popover, gpointer ud)
+{
+    (void)popover; (void)ud;
+    collab_update_ui();
+}
+
+/* One CSS class per cursor colour. */
+static void install_color_css(void)
+{
+    static gboolean installed;
+    if (installed) return;
+    installed = TRUE;
+
+    g_autoptr(GString) css = g_string_new(NULL);
+    for (int i = 0; i < PEER_COLORS_N; i++)
+        g_string_append_printf(css,
+                               ".collab-color-%d avatar {"
+                               "  background-image: linear-gradient(mix(%s, white, 0.2), %s);"
+                               "  color: white;"
+                               "}",
+                               i, PEER_COLORS[i], PEER_COLORS[i]);
+    g_autoptr(GtkCssProvider) provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(provider, css->str);
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+                                               GTK_STYLE_PROVIDER(provider),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
+static GtkWidget *make_hint(const char *text)
+{
+    GtkWidget *label = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_widget_add_css_class(label, "caption");
+    gtk_widget_add_css_class(label, "dim-label");
+    return label;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1065,7 +1065,9 @@ void silktex_collab_setup_window(SilktexWindow *self)
     C.window = self;
     g_object_add_weak_pointer(G_OBJECT(self), (gpointer *)&C.window);
 
-    /* ── Header button child: icon stack + spinner + peer-count badge ── */
+    install_color_css();
+
+    /* ── Header button child: icon stack + spinner + avatars + badge ── */
     GtkWidget *btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
 
     GtkWidget *stack = gtk_stack_new();
@@ -1086,13 +1088,19 @@ void silktex_collab_setup_window(SilktexWindow *self)
     gtk_widget_set_visible(btn_spinner, FALSE);
     C.btn_spinner = GTK_SPINNER(btn_spinner);
 
+    GtkWidget *avatars = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(avatars, "collab-avatars");
+    C.avatars = GTK_BOX(avatars);
+
     GtkWidget *badge = gtk_label_new("");
+    gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(badge, "collab-badge");
     gtk_widget_set_visible(badge, FALSE);
     C.peers_badge = GTK_LABEL(badge);
 
     gtk_box_append(GTK_BOX(btn_box), stack);
     gtk_box_append(GTK_BOX(btn_box), btn_spinner);
+    gtk_box_append(GTK_BOX(btn_box), avatars);
     gtk_box_append(GTK_BOX(btn_box), badge);
     gtk_menu_button_set_child(self->btn_collab, btn_box);
 
@@ -1115,6 +1123,7 @@ void silktex_collab_setup_window(SilktexWindow *self)
     gtk_label_set_xalign(GTK_LABEL(name_lbl), 0.0f);
 
     GtkWidget *name_entry = gtk_entry_new();
+    gtk_label_set_mnemonic_widget(GTK_LABEL(name_lbl), name_entry);
     gtk_entry_set_placeholder_text(GTK_ENTRY(name_entry), _("Enter your name…"));
     gtk_widget_set_hexpand(name_entry, TRUE);
     /* Pre-fill with the system username. */
@@ -1153,9 +1162,24 @@ void silktex_collab_setup_window(SilktexWindow *self)
     gtk_box_append(GTK_BOX(status_row), status_spinner);
     gtk_box_append(GTK_BOX(popover_box), status_row);
 
+    GtkWidget *people = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(people, 12);
+    gtk_widget_set_margin_end(people, 12);
+    gtk_widget_set_margin_bottom(people, 12);
+    C.people = GTK_BOX(people);
+
+    GtkWidget *people_scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(people_scroller), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(people_scroller), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(people_scroller), 220);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(people_scroller), people);
+    C.people_scroller = people_scroller;
+    gtk_box_append(GTK_BOX(popover_box), people_scroller);
+
     gtk_box_append(GTK_BOX(popover_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
-    /* ── Session ID row (shown when hosting) ── */
+    /* ── Session ID row (shown during a session) ── */
     GtkWidget *id_rev = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(id_rev), GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
     gtk_revealer_set_reveal_child(GTK_REVEALER(id_rev), FALSE);
@@ -1177,19 +1201,21 @@ void silktex_collab_setup_window(SilktexWindow *self)
     gtk_editable_set_editable(GTK_EDITABLE(code_entry), FALSE);
     gtk_widget_add_css_class(code_entry, "monospace");
     gtk_widget_set_hexpand(code_entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(code_entry), _("Starting session…"));
+    gtk_label_set_mnemonic_widget(GTK_LABEL(id_title), code_entry);
     C.session_id_entry = GTK_ENTRY(code_entry);
 
     GtkWidget *copy_btn = gtk_button_new_from_icon_name("edit-copy-symbolic");
     gtk_widget_add_css_class(copy_btn, "flat");
     gtk_widget_add_css_class(copy_btn, "circular");
-    gtk_widget_set_tooltip_text(copy_btn, _("Copy session code"));
+    gtk_widget_set_tooltip_text(copy_btn, _("Copy Session Code"));
     gtk_widget_set_valign(copy_btn, GTK_ALIGN_CENTER);
     g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_copy_btn_clicked), NULL);
 
     gtk_box_append(GTK_BOX(code_row), code_entry);
     gtk_box_append(GTK_BOX(code_row), copy_btn);
     gtk_box_append(GTK_BOX(id_box), code_row);
+    gtk_box_append(GTK_BOX(id_box),
+                   make_hint(_("Anyone with this code can read and edit this document.")));
     gtk_revealer_set_child(GTK_REVEALER(id_rev), id_box);
     gtk_box_append(GTK_BOX(popover_box), id_rev);
 
@@ -1206,38 +1232,43 @@ void silktex_collab_setup_window(SilktexWindow *self)
     gtk_widget_set_margin_top(join_outer, 8);
     gtk_widget_set_margin_bottom(join_outer, 12);
 
-    GtkWidget *join_title = gtk_label_new(_("Join a Session"));
-    gtk_widget_add_css_class(join_title, "caption-heading");
-    gtk_label_set_xalign(GTK_LABEL(join_title), 0.0f);
-    gtk_box_append(GTK_BOX(join_outer), join_title);
-
-    GtkWidget *join_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(join_entry), _("Paste session code"));
-    gtk_entry_set_activates_default(GTK_ENTRY(join_entry), TRUE);
-    gtk_widget_add_css_class(join_entry, "monospace");
-    gtk_widget_set_hexpand(join_entry, TRUE);
-    C.join_entry = GTK_EDITABLE(join_entry);
-    g_signal_connect(join_entry, "activate", G_CALLBACK(on_join_entry_activate), NULL);
-    gtk_box_append(GTK_BOX(join_outer), join_entry);
-
-    GtkWidget *btns_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_margin_top(btns_box, 2);
+    GtkWidget *start_title = gtk_label_new(_("Share This Document"));
+    gtk_widget_add_css_class(start_title, "caption-heading");
+    gtk_label_set_xalign(GTK_LABEL(start_title), 0.0f);
+    gtk_box_append(GTK_BOX(join_outer), start_title);
+    gtk_box_append(GTK_BOX(join_outer),
+                   make_hint(_("Get a code that lets others edit the current document with you.")));
 
     GtkWidget *start_btn = gtk_button_new_with_label(_("Start Session"));
     gtk_widget_add_css_class(start_btn, "suggested-action");
     gtk_widget_add_css_class(start_btn, "pill");
-    gtk_widget_set_hexpand(start_btn, TRUE);
     g_signal_connect(start_btn, "clicked", G_CALLBACK(on_start_btn_clicked), NULL);
+    gtk_box_append(GTK_BOX(join_outer), start_btn);
+
+    GtkWidget *join_title = gtk_label_new(_("Join a Session"));
+    gtk_widget_add_css_class(join_title, "caption-heading");
+    gtk_label_set_xalign(GTK_LABEL(join_title), 0.0f);
+    gtk_widget_set_margin_top(join_title, 12);
+    gtk_box_append(GTK_BOX(join_outer), join_title);
+
+    GtkWidget *join_row   = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *join_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(join_entry), _("Paste session code"));
+    gtk_label_set_mnemonic_widget(GTK_LABEL(join_title), join_entry);
+    gtk_widget_add_css_class(join_entry, "monospace");
+    gtk_widget_set_hexpand(join_entry, TRUE);
+    C.join_entry = GTK_EDITABLE(join_entry);
+    g_signal_connect(join_entry, "activate", G_CALLBACK(on_join_entry_activate), NULL);
 
     GtkWidget *join_do_btn = gtk_button_new_with_label(_("Join"));
-    gtk_widget_add_css_class(join_do_btn, "pill");
-    gtk_widget_set_hexpand(join_do_btn, TRUE);
-    gtk_widget_set_tooltip_text(join_do_btn, _("Join the session whose ID is entered above"));
+    gtk_widget_set_sensitive(join_do_btn, FALSE);
+    gtk_widget_set_tooltip_text(join_do_btn, _("Open the shared document in a new tab"));
     g_signal_connect(join_do_btn, "clicked", G_CALLBACK(on_join_btn_clicked), NULL);
+    g_signal_connect(join_entry, "changed", G_CALLBACK(on_join_entry_changed), join_do_btn);
 
-    gtk_box_append(GTK_BOX(btns_box), start_btn);
-    gtk_box_append(GTK_BOX(btns_box), join_do_btn);
-    gtk_box_append(GTK_BOX(join_outer), btns_box);
+    gtk_box_append(GTK_BOX(join_row), join_entry);
+    gtk_box_append(GTK_BOX(join_row), join_do_btn);
+    gtk_box_append(GTK_BOX(join_outer), join_row);
     gtk_revealer_set_child(GTK_REVEALER(join_rev), join_outer);
     gtk_box_append(GTK_BOX(popover_box), join_rev);
 
@@ -1275,6 +1306,7 @@ void silktex_collab_setup_window(SilktexWindow *self)
      * "Broken accounting of active state" warnings during dismissal. */
     g_signal_connect_swapped(popover, "closed",
                              G_CALLBACK(gtk_spinner_stop), C.status_spinner);
+    g_signal_connect(popover, "show", G_CALLBACK(on_popover_show), NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1286,12 +1318,13 @@ void silktex_collab_connect_editor(SilktexEditor *editor)
     /* Once a session is running, stay locked to the editor it was started
      * on — switching tabs or opening new ones must not move the session
      * to a different document. */
-    if (C.in_session || C.session_pending) {
-        collab_update_tab_indicator(TRUE);
-        return;
-    }
+    if (C.in_session || C.session_pending) return;
+    collab_bind_editor(editor);
+}
 
-    collab_start_node(); /* no-op if already running */
+static void collab_bind_editor(SilktexEditor *editor)
+{
+    if (!editor || editor == C.editor) return;
 
     /* Disconnect signals from the old buffer. */
     if (C.buf) {
@@ -1304,9 +1337,6 @@ void silktex_collab_connect_editor(SilktexEditor *editor)
         C.delete_handler = 0;
         C.cursor_handler = 0;
     }
-
-    /* The tag pointers belong to the old buffer's tag table — invalidate them. */
-    invalidate_peer_tags();
 
     if (C.editor)
         g_object_remove_weak_pointer(G_OBJECT(C.editor), (gpointer *)&C.editor);
@@ -1332,7 +1362,7 @@ void silktex_collab_connect_editor(SilktexEditor *editor)
 
 gboolean silktex_collab_is_bound_editor(SilktexEditor *editor)
 {
-    return editor != NULL && C.editor == editor && (C.in_session || C.session_pending);
+    return editor != NULL && C.editor == editor && collab_mirroring();
 }
 
 void silktex_collab_leave_session(void)

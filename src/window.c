@@ -52,6 +52,53 @@ void silktex_window_update_tab_title(SilktexWindow *self, AdwTabPage *page, Silk
     const char *modified = silktex_editor_get_modified(editor) ? "*" : "";
     g_autofree char *title = g_strdup_printf("%s%s", modified, basename);
     adw_tab_page_set_title(page, title);
+
+    /* Full path, so two "main.tex" tabs can be told apart (tooltips are Pango markup). */
+    const char *filename = silktex_editor_get_filename(editor);
+    g_autofree char *tooltip = filename ? g_markup_escape_text(filename, -1) : NULL;
+    adw_tab_page_set_tooltip(page, tooltip ? tooltip : "");
+}
+
+static AdwTabPage *first_modified_page(SilktexWindow *self)
+{
+    guint n = adw_tab_view_get_n_pages(self->tab_view);
+    for (guint i = 0; i < n; i++) {
+        AdwTabPage *page = adw_tab_view_get_nth_page(self->tab_view, i);
+        SilktexEditor *editor = silktex_window_editor_for_page(page);
+        if (editor && silktex_editor_get_modified(editor)) return page;
+    }
+    return NULL;
+}
+
+/* Logging out or quitting from the macOS Dock bypasses close-request, so ask
+ * the session to wait while there are unsaved documents. */
+static void set_quit_inhibit(SilktexWindow *self, gboolean unsaved)
+{
+    GtkApplication *app = GTK_APPLICATION(g_application_get_default());
+
+    if (unsaved && self->inhibit_cookie == 0) {
+        self->inhibit_cookie =
+            gtk_application_inhibit(app, GTK_WINDOW(self), GTK_APPLICATION_INHIBIT_LOGOUT,
+                                    _("There are unsaved documents"));
+    } else if (!unsaved && self->inhibit_cookie != 0) {
+        gtk_application_uninhibit(app, self->inhibit_cookie);
+        self->inhibit_cookie = 0;
+    }
+}
+
+/* Covers typing, undo, saving, autosaving and reloading alike. */
+static void on_buffer_modified_changed(GtkTextBuffer *buffer, gpointer user_data)
+{
+    SilktexWindow *self = SILKTEX_WINDOW(user_data);
+    guint n = adw_tab_view_get_n_pages(self->tab_view);
+    for (guint i = 0; i < n; i++) {
+        AdwTabPage *page = adw_tab_view_get_nth_page(self->tab_view, i);
+        SilktexEditor *editor = silktex_window_editor_for_page(page);
+        if (editor && GTK_TEXT_BUFFER(silktex_editor_get_buffer(editor)) == buffer)
+            silktex_window_update_tab_title(self, page, editor);
+    }
+    silktex_window_update_window_title(self);
+    set_quit_inhibit(self, first_modified_page(self) != NULL);
 }
 
 void silktex_window_update_page_label(SilktexWindow *self)
@@ -142,6 +189,33 @@ void silktex_window_restart_compile_timer(SilktexWindow *self)
     self->compile_timer_id = g_timeout_add_seconds((guint)delay, on_compile_timer, self);
 }
 
+static void show_toast_full(SilktexWindow *self, const char *message, const char *button_label,
+                            const char *action_name, guint timeout);
+
+/* GIO errors spell out the full path, which pushes the reason out of the toast. */
+static void show_file_error(SilktexWindow *self, GFile *file, const GError *error)
+{
+    g_autofree char *path = g_file_get_parse_name(file);
+    g_autofree char *base = g_file_get_basename(file);
+    g_auto(GStrv) parts = g_strsplit(error->message, path, -1);
+    g_autofree char *msg = g_strjoinv(base, parts);
+    show_toast_full(self, msg, NULL, NULL, 10);
+}
+
+/* Report a failing autosave once per document, not on every timer tick. */
+static void autosave_report(SilktexWindow *self, SilktexEditor *editor, const GError *error)
+{
+    if (g_object_get_data(G_OBJECT(editor), "silktex-autosave-failed")) return;
+    g_object_set_data(G_OBJECT(editor), "silktex-autosave-failed", GINT_TO_POINTER(TRUE));
+
+    g_autofree char *base = silktex_editor_get_basename(editor);
+    g_autofree char *msg = g_strdup_printf(g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG)
+                                               ? _("“%s” changed on disk and was not autosaved")
+                                               : _("“%s” could not be autosaved"),
+                                           base);
+    show_toast_full(self, msg, NULL, NULL, 0);
+}
+
 static gboolean on_autosave_timer(gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
@@ -153,7 +227,12 @@ static gboolean on_autosave_timer(gpointer user_data)
             const char *fname = silktex_editor_get_filename(editor);
             if (fname && *fname) {
                 GFile *f = g_file_new_for_path(fname);
-                silktex_editor_save_file(editor, f, NULL);
+                GError *error = NULL;
+                if (silktex_editor_save_file(editor, f, &error))
+                    g_object_set_data(G_OBJECT(editor), "silktex-autosave-failed", NULL);
+                else
+                    autosave_report(self, editor, error);
+                g_clear_error(&error);
                 g_object_unref(f);
             }
         }
@@ -179,28 +258,27 @@ static void on_editor_changed(SilktexEditor *editor, gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
 
-    AdwTabPage *page = adw_tab_view_get_selected_page(self->tab_view);
-    if (page != NULL && silktex_window_editor_for_page(page) == editor) {
-        silktex_window_update_tab_title(self, page, editor);
-        silktex_window_update_window_title(self);
-    }
-
     if (self->auto_compile) {
         silktex_window_restart_compile_timer(self);
     }
+}
+
+/* The preview always belongs to the active document: show its PDF or nothing. */
+static void show_active_pdf(SilktexWindow *self)
+{
+    SilktexEditor *editor = silktex_window_get_active_editor(self);
+    const char *pdffile = editor ? silktex_editor_get_pdffile(editor) : NULL;
+    if (pdffile != NULL && g_file_test(pdffile, G_FILE_TEST_EXISTS))
+        silktex_preview_load_file(self->preview, pdffile);
+    else
+        silktex_preview_clear(self->preview);
 }
 
 static void on_compile_finished(SilktexCompiler *compiler, gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
 
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-    if (editor != NULL) {
-        const char *pdffile = silktex_editor_get_pdffile(editor);
-        if (pdffile != NULL && g_file_test(pdffile, G_FILE_TEST_EXISTS)) {
-            silktex_preview_load_file(self->preview, pdffile);
-        }
-    }
+    show_active_pdf(self);
     silktex_window_update_log_panel(self);
     if (self->preview_status) gtk_label_set_label(self->preview_status, _("Compiled"));
     if (self->log_scroll) gtk_widget_remove_css_class(GTK_WIDGET(self->log_scroll), "error");
@@ -210,20 +288,19 @@ static void on_compile_finished(SilktexCompiler *compiler, gpointer user_data)
 static void on_compile_error(SilktexCompiler *compiler, gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
-    silktex_window_show_toast(self, _("Compilation error — see compile log"));
+    /* Auto-compile retries after every pause in typing; only announce the first failure. */
+    if (!gtk_widget_has_css_class(GTK_WIDGET(self->btn_compile), "error")) {
+        gboolean log_hidden = self->log_scroll && !gtk_widget_get_visible(self->log_scroll);
+        show_toast_full(self, _("Compilation failed"), log_hidden ? _("Show Log") : NULL,
+                        "win.toggle-log", 5);
+    }
     silktex_window_update_log_panel(self);
     if (self->preview_status) gtk_label_set_label(self->preview_status, _("Compile error"));
     if (self->log_scroll) gtk_widget_add_css_class(GTK_WIDGET(self->log_scroll), "error");
     if (self->btn_compile) gtk_widget_add_css_class(GTK_WIDGET(self->btn_compile), "error");
 
     /* Compiler restored last-good PDF on failure; load it if it exists. */
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-    if (editor != NULL) {
-        const char *pdffile = silktex_editor_get_pdffile(editor);
-        if (pdffile != NULL && g_file_test(pdffile, G_FILE_TEST_EXISTS)) {
-            silktex_preview_load_file(self->preview, pdffile);
-        }
-    }
+    show_active_pdf(self);
 }
 
 static void on_preview_page_changed(GObject *p, GParamSpec *ps, gpointer ud)
@@ -273,8 +350,11 @@ GtkWidget *silktex_window_create_editor_page(SilktexWindow *self, SilktexEditor 
     g_object_set_data_full(G_OBJECT(scrolled), "silktex-editor", g_object_ref(editor),
                            g_object_unref);
 
-    g_signal_connect(editor, "changed", G_CALLBACK(on_editor_changed), self);
-    silktex_collab_connect_editor(editor);
+    /* The editor can outlive the window, the handlers must not. */
+    g_signal_connect_object(editor, "changed", G_CALLBACK(on_editor_changed), self,
+                            G_CONNECT_DEFAULT);
+    g_signal_connect_object(silktex_editor_get_buffer(editor), "modified-changed",
+                            G_CALLBACK(on_buffer_modified_changed), self, G_CONNECT_DEFAULT);
 
     silktex_editor_apply_settings(editor);
     silktex_window_apply_theme_to_editor(editor);
@@ -317,27 +397,36 @@ static void action_new(GSimpleAction *action, GVariant *parameter, gpointer user
     silktex_window_new_tab(SILKTEX_WINDOW(user_data));
 }
 
+/* The user closing a file dialog is not an error. */
+static gboolean is_dialog_dismissal(const GError *error)
+{
+    return g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED) ||
+           g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED);
+}
+
+/* File dialogs hold a ref on the window, which may be disposed before they answer. */
+static gboolean window_is_disposed(SilktexWindow *self)
+{
+    return self->compiler == NULL;
+}
+
 static void on_open_response(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    SilktexWindow *self = SILKTEX_WINDOW(user_data);
+    g_autoptr(SilktexWindow) self = SILKTEX_WINDOW(user_data);
     GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
     GError *error = NULL;
 
     GFile *file = gtk_file_dialog_open_finish(dialog, result, &error);
     if (file == NULL) {
-        if (error && !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED)) {
-            g_warning("Failed to open file: %s", error->message);
-        }
+        if (!window_is_disposed(self) && !is_dialog_dismissal(error))
+            silktex_window_show_toast(self, error->message);
         g_clear_error(&error);
         return;
     }
 
-    silktex_window_open_file(self, file);
+    if (!window_is_disposed(self)) silktex_window_open_file(self, file);
     g_object_unref(file);
 }
-
-static void set_last_tex_save_dir_from_file(SilktexWindow *self, GFile *file);
-static GFile *build_default_save_folder(SilktexWindow *self);
 
 static void action_open(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
@@ -359,57 +448,11 @@ static void action_open(GSimpleAction *action, GVariant *parameter, gpointer use
     gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
     gtk_file_dialog_set_default_filter(dialog, filter);
 
-    gtk_file_dialog_open(dialog, GTK_WINDOW(self), NULL, on_open_response, self);
+    gtk_file_dialog_open(dialog, GTK_WINDOW(self), NULL, on_open_response, g_object_ref(self));
 
     g_object_unref(filters);
     g_object_unref(filter);
-}
-
-static void on_save_response(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-    SilktexWindow *self = SILKTEX_WINDOW(user_data);
-    GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
-    GError *error = NULL;
-
-    GFile *file = gtk_file_dialog_save_finish(dialog, result, &error);
-    if (file == NULL) {
-        if (error && !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED)) {
-            g_warning("Failed to save file: %s", error->message);
-        }
-        g_clear_error(&error);
-        return;
-    }
-
-    /* GtkFileDialog has no auto-suffix API — append .tex if the user typed a bare name. */
-    g_autofree char *picked_path = g_file_get_path(file);
-    if (picked_path) {
-        g_autofree char *lower = g_ascii_strdown(picked_path, -1);
-        if (!g_str_has_suffix(lower, ".tex") && !g_str_has_suffix(lower, ".ltx") &&
-            !g_str_has_suffix(lower, ".sty") && !g_str_has_suffix(lower, ".cls")) {
-            g_autofree char *with_tex = g_strconcat(picked_path, ".tex", NULL);
-            g_object_unref(file);
-            file = g_file_new_for_path(with_tex);
-        }
-    }
-
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-    if (editor != NULL) {
-        GError *save_error = NULL;
-        if (!silktex_editor_save_file(editor, file, &save_error)) {
-            silktex_window_show_toast(self, save_error ? save_error->message : _("Save failed"));
-            g_clear_error(&save_error);
-        } else {
-            set_last_tex_save_dir_from_file(self, file);
-            AdwTabPage *page = adw_tab_view_get_selected_page(self->tab_view);
-            silktex_window_update_tab_title(self, page, editor);
-            silktex_window_update_window_title(self);
-            add_to_recent(file);
-            silktex_window_git_refresh_state(self);
-            silktex_window_show_toast(self, _("File saved"));
-        }
-    }
-
-    g_object_unref(file);
+    g_object_unref(dialog);
 }
 
 static void set_last_tex_save_dir_from_file(SilktexWindow *self, GFile *file)
@@ -423,8 +466,14 @@ static void set_last_tex_save_dir_from_file(SilktexWindow *self, GFile *file)
     self->last_tex_save_dir = g_strdup(dir);
 }
 
-static GFile *build_default_save_folder(SilktexWindow *self)
+static GFile *build_default_save_folder(SilktexWindow *self, SilktexEditor *editor)
 {
+    const char *filename = editor ? silktex_editor_get_filename(editor) : NULL;
+    if (filename) {
+        g_autofree char *dir = g_path_get_dirname(filename);
+        if (g_file_test(dir, G_FILE_TEST_IS_DIR)) return g_file_new_for_path(dir);
+    }
+
     if (self && self->last_tex_save_dir && *self->last_tex_save_dir &&
         g_file_test(self->last_tex_save_dir, G_FILE_TEST_IS_DIR))
         return g_file_new_for_path(self->last_tex_save_dir);
@@ -467,7 +516,7 @@ static void configure_tex_save_dialog(GtkFileDialog *dialog, SilktexWindow *self
         }
     }
     gtk_file_dialog_set_initial_name(dialog, suggested ? suggested : "untitled.tex");
-    g_autoptr(GFile) folder = build_default_save_folder(self);
+    g_autoptr(GFile) folder = build_default_save_folder(self, editor);
     if (folder) gtk_file_dialog_set_initial_folder(dialog, folder);
 
     g_object_unref(filters);
@@ -475,71 +524,213 @@ static void configure_tex_save_dialog(GtkFileDialog *dialog, SilktexWindow *self
     g_object_unref(all_filter);
 }
 
+/* Called when an interactive save ended; `saved` is FALSE on cancel, error or reload. */
+typedef void (*SaveDoneFunc)(SilktexWindow *self, AdwTabPage *page, gboolean saved);
+
+typedef struct {
+    SilktexWindow *self;
+    AdwTabPage *page;
+    GFile *file;
+    gboolean announce; /* the user picked a new name, confirm it with a toast */
+    SaveDoneFunc done; /* may be NULL */
+} SaveOp;
+
+static void save_op_run(SaveOp *op);
+
+static void save_op_finish(SaveOp *op, gboolean saved)
+{
+    if (op->done && !window_is_disposed(op->self)) op->done(op->self, op->page, saved);
+    g_clear_object(&op->file);
+    g_object_unref(op->page);
+    g_object_unref(op->self);
+    g_free(op);
+}
+
+static void reload_editor(SilktexWindow *self, SilktexEditor *editor, GFile *file)
+{
+    GError *error = NULL;
+    if (silktex_editor_load_file(editor, file, &error))
+        g_object_set_data(G_OBJECT(editor), "silktex-autosave-failed", NULL);
+    else
+        show_file_error(self, file, error);
+    g_clear_error(&error);
+}
+
+static void on_disk_conflict_response(AdwAlertDialog *dialog, const char *response,
+                                      gpointer user_data)
+{
+    (void)dialog;
+    SaveOp *op = user_data;
+    SilktexEditor *editor = silktex_window_editor_for_page(op->page);
+
+    if (editor && g_strcmp0(response, "overwrite") == 0) {
+        silktex_editor_ignore_disk_changes(editor);
+        save_op_run(op);
+        return;
+    }
+    if (editor && g_strcmp0(response, "reload") == 0) reload_editor(op->self, editor, op->file);
+    save_op_finish(op, FALSE);
+}
+
+static void present_disk_conflict_dialog(SaveOp *op)
+{
+    g_autofree char *base = g_file_get_basename(op->file);
+    AdwAlertDialog *dlg = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("File Changed on Disk"), NULL));
+    adw_alert_dialog_format_body(dlg,
+                                 _("“%s” was changed by another program since you opened it. "
+                                   "Overwriting discards those changes, reloading discards yours."),
+                                 base);
+    adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
+    adw_alert_dialog_add_response(dlg, "reload", _("Reload"));
+    adw_alert_dialog_add_response(dlg, "overwrite", _("Overwrite"));
+    adw_alert_dialog_set_response_appearance(dlg, "reload", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_response_appearance(dlg, "overwrite", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_default_response(dlg, "cancel");
+    adw_alert_dialog_set_close_response(dlg, "cancel");
+    g_signal_connect(dlg, "response", G_CALLBACK(on_disk_conflict_response), op);
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(op->self));
+}
+
+static void save_op_run(SaveOp *op)
+{
+    SilktexWindow *self = op->self;
+    SilktexEditor *editor = silktex_window_editor_for_page(op->page);
+    GError *error = NULL;
+
+    if (editor && silktex_editor_save_file(editor, op->file, &error)) {
+        g_object_set_data(G_OBJECT(editor), "silktex-autosave-failed", NULL);
+        set_last_tex_save_dir_from_file(self, op->file);
+        silktex_window_update_tab_title(self, op->page, editor);
+        silktex_window_update_window_title(self);
+        add_to_recent(op->file);
+        silktex_window_git_refresh_state(self);
+        if (op->announce) silktex_window_show_toast(self, _("File saved"));
+        save_op_finish(op, TRUE);
+    } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG)) {
+        present_disk_conflict_dialog(op);
+    } else {
+        if (error) show_file_error(self, op->file, error);
+        save_op_finish(op, FALSE);
+    }
+    g_clear_error(&error);
+}
+
+static void on_replace_response(AdwAlertDialog *dialog, const char *response, gpointer user_data)
+{
+    (void)dialog;
+    if (g_strcmp0(response, "replace") == 0)
+        save_op_run(user_data);
+    else
+        save_op_finish(user_data, FALSE);
+}
+
+static void on_save_response(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SaveOp *op = user_data;
+    GError *error = NULL;
+
+    op->file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (op->file == NULL || window_is_disposed(op->self)) {
+        if (error && !window_is_disposed(op->self) && !is_dialog_dismissal(error))
+            silktex_window_show_toast(op->self, error->message);
+        g_clear_error(&error);
+        save_op_finish(op, FALSE);
+        return;
+    }
+
+    /* GtkFileDialog has no auto-suffix API — append .tex if the user typed a bare name. */
+    g_autofree char *picked_path = g_file_get_path(op->file);
+    if (picked_path) {
+        g_autofree char *lower = g_ascii_strdown(picked_path, -1);
+        if (!g_str_has_suffix(lower, ".tex") && !g_str_has_suffix(lower, ".ltx") &&
+            !g_str_has_suffix(lower, ".sty") && !g_str_has_suffix(lower, ".cls")) {
+            g_autofree char *with_tex = g_strconcat(picked_path, ".tex", NULL);
+            g_object_unref(op->file);
+            op->file = g_file_new_for_path(with_tex);
+
+            /* The file dialog only asked about the name without the suffix. */
+            if (g_file_test(with_tex, G_FILE_TEST_EXISTS)) {
+                g_autofree char *base = g_path_get_basename(with_tex);
+                AdwAlertDialog *dlg =
+                    ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Replace File?"), NULL));
+                adw_alert_dialog_format_body(
+                    dlg, _("“%s” already exists. Replacing it will overwrite its contents."), base);
+                adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
+                adw_alert_dialog_add_response(dlg, "replace", _("Replace"));
+                adw_alert_dialog_set_response_appearance(dlg, "replace", ADW_RESPONSE_DESTRUCTIVE);
+                adw_alert_dialog_set_default_response(dlg, "cancel");
+                adw_alert_dialog_set_close_response(dlg, "cancel");
+                g_signal_connect(dlg, "response", G_CALLBACK(on_replace_response), op);
+                adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(op->self));
+                return;
+            }
+        }
+    }
+
+    save_op_run(op);
+}
+
+/* Save a document, asking for a name if it has none or `choose_name` is set. */
+static void save_page(SilktexWindow *self, AdwTabPage *page, gboolean choose_name,
+                      SaveDoneFunc done)
+{
+    SilktexEditor *editor = silktex_window_editor_for_page(page);
+    if (editor == NULL) return;
+
+    SaveOp *op = g_new0(SaveOp, 1);
+    op->self = g_object_ref(self);
+    op->page = g_object_ref(page);
+    op->done = done;
+
+    const char *filename = silktex_editor_get_filename(editor);
+    if (filename != NULL && !choose_name) {
+        op->file = g_file_new_for_path(filename);
+        save_op_run(op);
+        return;
+    }
+
+    op->announce = TRUE;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog,
+                              choose_name ? _("Save LaTeX Document As") : _("Save LaTeX Document"));
+    gtk_file_dialog_set_modal(dialog, TRUE);
+    configure_tex_save_dialog(dialog, self, editor);
+    gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, on_save_response, op);
+    g_object_unref(dialog);
+}
+
 static void action_save(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-
-    if (editor == NULL) return;
-
-    const char *filename = silktex_editor_get_filename(editor);
-    if (filename != NULL) {
-        GFile *file = g_file_new_for_path(filename);
-        GError *error = NULL;
-        if (!silktex_editor_save_file(editor, file, &error)) {
-            silktex_window_show_toast(self, error ? error->message : _("Save failed"));
-            g_clear_error(&error);
-        } else {
-            set_last_tex_save_dir_from_file(self, file);
-            AdwTabPage *page = adw_tab_view_get_selected_page(self->tab_view);
-            silktex_window_update_tab_title(self, page, editor);
-            silktex_window_update_window_title(self);
-            add_to_recent(file);
-            silktex_window_git_refresh_state(self);
-        }
-        g_object_unref(file);
-    } else {
-        GtkFileDialog *dialog = gtk_file_dialog_new();
-        gtk_file_dialog_set_title(dialog, _("Save LaTeX Document"));
-        gtk_file_dialog_set_modal(dialog, TRUE);
-        configure_tex_save_dialog(dialog, self, editor);
-        gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, on_save_response, self);
-    }
+    save_page(self, adw_tab_view_get_selected_page(self->tab_view), FALSE, NULL);
 }
 
 static void action_save_as(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
     SilktexWindow *self = SILKTEX_WINDOW(user_data);
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-
-    GtkFileDialog *dialog = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(dialog, _("Save LaTeX Document As"));
-    gtk_file_dialog_set_modal(dialog, TRUE);
-    configure_tex_save_dialog(dialog, self, editor);
-    gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, on_save_response, self);
+    save_page(self, adw_tab_view_get_selected_page(self->tab_view), TRUE, NULL);
 }
 
 static void on_export_response(GObject *source, GAsyncResult *res, gpointer user_data)
 {
-    SilktexWindow *self = SILKTEX_WINDOW(user_data);
-    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), res, NULL);
-    if (!file) return;
+    g_autoptr(SilktexWindow) self = SILKTEX_WINDOW(user_data);
+    GError *err = NULL;
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), res, &err);
+    if (!file) {
+        if (!window_is_disposed(self) && !is_dialog_dismissal(err))
+            silktex_window_show_toast(self, err->message);
+        g_clear_error(&err);
+        return;
+    }
 
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
+    SilktexEditor *editor =
+        window_is_disposed(self) ? NULL : silktex_window_get_active_editor(self);
     if (!editor) {
         g_object_unref(file);
         return;
     }
 
-    const char *src_pdf = silktex_editor_get_pdffile(editor);
-    if (!src_pdf || !g_file_test(src_pdf, G_FILE_TEST_EXISTS)) {
-        silktex_window_show_toast(self, _("No PDF yet — compile first"));
-        g_object_unref(file);
-        return;
-    }
-
-    GFile *src = g_file_new_for_path(src_pdf);
-    GError *err = NULL;
+    GFile *src = g_file_new_for_path(silktex_editor_get_pdffile(editor));
     if (!g_file_copy(src, file, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &err)) {
         silktex_window_show_toast(self, err ? err->message : _("Export failed"));
         g_clear_error(&err);
@@ -553,19 +744,26 @@ static void on_export_response(GObject *source, GAsyncResult *res, gpointer user
 static void action_export_pdf(GSimpleAction *a, GVariant *p, gpointer ud)
 {
     SilktexWindow *self = SILKTEX_WINDOW(ud);
+    SilktexEditor *editor = silktex_window_get_active_editor(self);
+    if (!editor) return;
+
+    const char *pdf = silktex_editor_get_pdffile(editor);
+    if (!pdf || !g_file_test(pdf, G_FILE_TEST_EXISTS)) {
+        silktex_window_show_toast(self, _("No PDF yet — compile first"));
+        return;
+    }
+
     GtkFileDialog *dlg = gtk_file_dialog_new();
     gtk_file_dialog_set_title(dlg, _("Export PDF"));
-    SilktexEditor *editor = silktex_window_get_active_editor(self);
-    if (editor) {
-        g_autofree char *base = silktex_editor_get_basename(editor);
-        char *dot = base ? strrchr(base, '.') : NULL;
-        if (dot) *dot = '\0';
-        g_autofree char *name = g_strdup_printf("%s.pdf", base ? base : "document");
-        gtk_file_dialog_set_initial_name(dlg, name);
-    }
-    g_autoptr(GFile) folder = build_default_save_folder(self);
+    g_autofree char *base = silktex_editor_get_basename(editor);
+    char *dot = strrchr(base, '.');
+    if (dot) *dot = '\0';
+    g_autofree char *name = g_strdup_printf("%s.pdf", base);
+    gtk_file_dialog_set_initial_name(dlg, name);
+    g_autoptr(GFile) folder = build_default_save_folder(self, editor);
     if (folder) gtk_file_dialog_set_initial_folder(dlg, folder);
-    gtk_file_dialog_save(dlg, GTK_WINDOW(self), NULL, on_export_response, self);
+    gtk_file_dialog_save(dlg, GTK_WINDOW(self), NULL, on_export_response, g_object_ref(self));
+    g_object_unref(dlg);
 }
 
 static void action_close_tab(GSimpleAction *action, GVariant *parameter, gpointer user_data)
@@ -592,6 +790,7 @@ static void action_compile(GSimpleAction *a, GVariant *p, gpointer ud)
     SilktexEditor *e = silktex_window_get_active_editor(self);
     if (e) {
         if (self->preview_status) gtk_label_set_label(self->preview_status, _("Compiling…"));
+        gtk_widget_remove_css_class(GTK_WIDGET(self->btn_compile), "error");
         silktex_editor_update_workfile(e);
         silktex_compiler_force_compile(self->compiler, e);
     }
@@ -825,7 +1024,8 @@ static void action_forward_sync(GSimpleAction *a, GVariant *p, gpointer ud)
     const char *pdf = silktex_editor_get_pdffile(e);
     if (!pdf) return;
     if (!silktex_synctex_forward(e, self->preview, pdf)) {
-        if (g_find_program_in_path("synctex") == NULL) {
+        g_autofree char *tool = g_find_program_in_path("synctex");
+        if (tool == NULL) {
             silktex_window_show_toast(self, _("SyncTeX: 'synctex' command not found in PATH"));
         } else if (!config_get_boolean("Compile", "synctex")) {
             silktex_window_show_toast(
@@ -846,7 +1046,8 @@ static void on_preview_inverse_sync_requested(SilktexPreview *preview, int page,
     const char *pdf = silktex_editor_get_pdffile(editor);
     if (!pdf) return;
     if (!silktex_synctex_inverse(editor, pdf, page, x, y)) {
-        if (g_find_program_in_path("synctex") == NULL) {
+        g_autofree char *tool = g_find_program_in_path("synctex");
+        if (tool == NULL) {
             silktex_window_show_toast(self, _("SyncTeX: 'synctex' command not found in PATH"));
         } else if (!config_get_boolean("Compile", "synctex")) {
             silktex_window_show_toast(
@@ -884,11 +1085,10 @@ static void action_preferences(GSimpleAction *a, GVariant *p, gpointer ud)
 static void action_fullscreen(GSimpleAction *a, GVariant *p, gpointer ud)
 {
     SilktexWindow *self = SILKTEX_WINDOW(ud);
-    self->is_fullscreen = !self->is_fullscreen;
-    if (self->is_fullscreen)
-        gtk_window_fullscreen(GTK_WINDOW(self));
-    else
+    if (gtk_window_is_fullscreen(GTK_WINDOW(self)))
         gtk_window_unfullscreen(GTK_WINDOW(self));
+    else
+        gtk_window_fullscreen(GTK_WINDOW(self));
 }
 
 static void action_toggle_log(GSimpleAction *a, GVariant *p, gpointer ud)
@@ -941,6 +1141,7 @@ static void action_run_bibtex(GSimpleAction *a, GVariant *p, gpointer ud)
     SilktexEditor *e = silktex_window_get_active_editor(self);
     if (!e) return;
     gboolean ok = silktex_compiler_run_bibtex(self->compiler, e);
+    silktex_window_update_log_panel(self);
     silktex_window_show_toast(self, ok ? _("BibTeX finished") : _("BibTeX failed"));
 }
 
@@ -950,6 +1151,7 @@ static void action_run_makeindex(GSimpleAction *a, GVariant *p, gpointer ud)
     SilktexEditor *e = silktex_window_get_active_editor(self);
     if (!e) return;
     gboolean ok = silktex_compiler_run_makeindex(self->compiler, e);
+    silktex_window_update_log_panel(self);
     silktex_window_show_toast(self, ok ? _("Makeindex finished") : _("Makeindex failed"));
 }
 
@@ -987,7 +1189,9 @@ static void action_cleanup(GSimpleAction *a, GVariant *p, gpointer ud)
         }
     }
 
-    g_autofree char *msg = g_strdup_printf(_("Removed %d build file(s)"), removed);
+    g_autofree char *msg = g_strdup_printf(g_dngettext(GETTEXT_PACKAGE, "Removed %d build file",
+                                                       "Removed %d build files", (gulong)removed),
+                                           removed);
     silktex_window_show_toast(self, msg);
 }
 
@@ -999,13 +1203,15 @@ static void action_stats(GSimpleAction *a, GVariant *p, gpointer ud)
     g_autofree char *text = silktex_editor_get_text(e);
     if (!text) return;
 
-    int chars = 0, words = 0, lines = 0, math = 0;
+    int words = 0, math = 0;
+    int chars = (int)g_utf8_strlen(text, -1);
+    int lines = gtk_text_buffer_get_line_count(GTK_TEXT_BUFFER(silktex_editor_get_buffer(e)));
     gboolean in_word = FALSE;
     gboolean in_math = FALSE;
     for (const char *p_ = text; *p_; p_++) {
-        chars++;
-        if (*p_ == '\n') lines++;
-        if (*p_ == '$') {
+        if (*p_ == '$' && p_[1] == '$') {
+            p_++; /* $$ delimits display math */
+        } else if (*p_ == '$' && !(p_ > text && p_[-1] == '\\')) {
             if (!in_math) math++;
             in_math = !in_math;
         }
@@ -1037,7 +1243,11 @@ static void action_open_pdf_external(GSimpleAction *a, GVariant *p, gpointer ud)
         return;
     }
     g_autofree char *uri = g_filename_to_uri(pdf, NULL, NULL);
-    if (uri) g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    GError *error = NULL;
+    if (uri && !g_app_info_launch_default_for_uri(uri, NULL, &error)) {
+        silktex_window_show_toast(self, error->message);
+        g_error_free(error);
+    }
 }
 
 void silktex_window_on_prefs_apply(gpointer user_data)
@@ -1117,9 +1327,23 @@ static void on_tab_changed(AdwTabView *view, GParamSpec *pspec, gpointer user_da
     silktex_window_update_window_title(self);
 
     SilktexEditor *editor = silktex_window_get_active_editor(self);
+
+    static const char *const document_actions[] = {
+        "save",  "save-as",    "export-pdf",    "close-tab",    "undo",
+        "redo",  "compile",    "find",          "find-replace", "forward-sync",
+        "stats", "run-bibtex", "run-makeindex", "cleanup",      "open-pdf-external"};
+    for (gsize i = 0; i < G_N_ELEMENTS(document_actions); i++) {
+        GAction *action = g_action_map_lookup_action(G_ACTION_MAP(self), document_actions[i]);
+        g_simple_action_set_enabled(G_SIMPLE_ACTION(action), editor != NULL);
+    }
+
+    show_active_pdf(self);
+
     if (editor != NULL) {
         silktex_searchbar_set_editor(self->searchbar, editor);
         silktex_structure_set_editor(self->structure, editor);
+        /* A new session shares the visible document; no-op while one is running. */
+        silktex_collab_connect_editor(editor);
         if (self->auto_compile) silktex_window_restart_compile_timer(self);
     } else {
         /* Last tab closed — drop the refs so the dead document's outline/search go away. */
@@ -1135,59 +1359,43 @@ typedef struct {
     SilktexWindow *win;
 } ClosePageData;
 
-static void on_close_save_response(GObject *source, GAsyncResult *result, gpointer user_data)
+static void on_saved_for_tab_close(SilktexWindow *self, AdwTabPage *page, gboolean saved)
 {
-    ClosePageData *d = user_data;
-    GError *error = NULL;
-    gboolean saved = FALSE;
-
-    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
-    if (file != NULL) {
-        SilktexEditor *editor = silktex_window_editor_for_page(d->page);
-        if (editor) saved = silktex_editor_save_file(editor, file, &error);
-        g_object_unref(file);
-    }
-    if (!saved && error && !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED)) {
-        silktex_window_show_toast(d->win, error->message);
-    }
-    g_clear_error(&error);
-
-    adw_tab_view_close_page_finish(d->view, d->page, saved);
-    g_free(d);
+    adw_tab_view_close_page_finish(self->tab_view, page, saved);
 }
 
 static void on_close_dialog_response(AdwAlertDialog *dialog, const char *response,
                                      gpointer user_data)
 {
     ClosePageData *d = user_data;
-    SilktexEditor *editor = silktex_window_editor_for_page(d->page);
 
-    if (g_strcmp0(response, "save") == 0 && editor) {
-        const char *fname = silktex_editor_get_filename(editor);
-        if (fname && *fname) {
-            GFile *f = g_file_new_for_path(fname);
-            GError *error = NULL;
-            gboolean ok = silktex_editor_save_file(editor, f, &error);
-            g_object_unref(f);
-            if (!ok) silktex_window_show_toast(d->win, error ? error->message : _("Save failed"));
-            g_clear_error(&error);
-            adw_tab_view_close_page_finish(d->view, d->page, ok);
-        } else {
-            /* Untitled: ask where to save; close only once the save succeeds. */
-            GtkFileDialog *dialog = gtk_file_dialog_new();
-            gtk_file_dialog_set_title(dialog, _("Save LaTeX Document"));
-            gtk_file_dialog_set_modal(dialog, TRUE);
-            configure_tex_save_dialog(dialog, d->win, editor);
-            gtk_file_dialog_save(dialog, GTK_WINDOW(d->win), NULL, on_close_save_response, d);
-            return; /* d is freed in on_close_save_response */
-        }
-    } else if (g_strcmp0(response, "discard") == 0) {
-        adw_tab_view_close_page_finish(d->view, d->page, TRUE);
-    } else {
-        adw_tab_view_close_page_finish(d->view, d->page, FALSE);
-    }
+    if (g_strcmp0(response, "save") == 0)
+        save_page(d->win, d->page, FALSE, on_saved_for_tab_close);
+    else
+        adw_tab_view_close_page_finish(d->view, d->page, g_strcmp0(response, "discard") == 0);
 
     g_free(d);
+}
+
+static AdwAlertDialog *new_unsaved_changes_dialog(const char *body, const char *save_label)
+{
+    AdwAlertDialog *dlg = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Save Changes?"), body));
+    adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
+    adw_alert_dialog_add_response(dlg, "discard", _("Discard"));
+    adw_alert_dialog_add_response(dlg, "save", save_label);
+    adw_alert_dialog_set_response_appearance(dlg, "discard", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_response_appearance(dlg, "save", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dlg, "save");
+    adw_alert_dialog_set_close_response(dlg, "cancel");
+    return dlg;
+}
+
+static void ask_save_before_tab_close(ClosePageData *d)
+{
+    AdwAlertDialog *dlg = new_unsaved_changes_dialog(
+        _("This document has unsaved changes. Save before closing?"), _("Save"));
+    g_signal_connect(dlg, "response", G_CALLBACK(on_close_dialog_response), d);
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(d->win));
 }
 
 static void on_collab_close_dialog_response(AdwAlertDialog *dialog, const char *response,
@@ -1198,6 +1406,11 @@ static void on_collab_close_dialog_response(AdwAlertDialog *dialog, const char *
 
     if (g_strcmp0(response, "leave") == 0) {
         silktex_collab_leave_session();
+        SilktexEditor *editor = silktex_window_editor_for_page(d->page);
+        if (editor && silktex_editor_get_modified(editor)) {
+            ask_save_before_tab_close(d);
+            return;
+        }
         adw_tab_view_close_page_finish(d->view, d->page, TRUE);
     } else {
         adw_tab_view_close_page_finish(d->view, d->page, FALSE);
@@ -1242,20 +1455,118 @@ static gboolean on_close_page(AdwTabView *view, AdwTabPage *page, gpointer user_
     d->page = page;
     d->win = self;
 
-    AdwAlertDialog *dlg = ADW_ALERT_DIALOG(adw_alert_dialog_new(
-        _("Save Changes?"), _("This document has unsaved changes. Save before closing?")));
-    adw_alert_dialog_add_response(dlg, "cancel", _("Cancel"));
-    adw_alert_dialog_add_response(dlg, "discard", _("Discard"));
-    adw_alert_dialog_add_response(dlg, "save", _("Save"));
-    adw_alert_dialog_set_response_appearance(dlg, "discard", ADW_RESPONSE_DESTRUCTIVE);
-    adw_alert_dialog_set_response_appearance(dlg, "save", ADW_RESPONSE_SUGGESTED);
-    adw_alert_dialog_set_default_response(dlg, "save");
-    adw_alert_dialog_set_close_response(dlg, "cancel");
-
-    g_signal_connect(dlg, "response", G_CALLBACK(on_close_dialog_response), d);
-    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(self));
+    ask_save_before_tab_close(d);
 
     return GDK_EVENT_STOP;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Closing the window (title bar, Alt+F4 and app.quit all end up here) */
+
+static void save_window_state(SilktexWindow *self)
+{
+    int width, height;
+    gtk_window_get_default_size(GTK_WINDOW(self), &width, &height);
+    config_set_integer("Interface", "mainwindow_w", width);
+    config_set_integer("Interface", "mainwindow_h", height);
+    config_set_boolean("Interface", "mainwindow_max", gtk_window_is_maximized(GTK_WINDOW(self)));
+    config_save();
+}
+
+static gboolean destroy_window_idle(gpointer user_data)
+{
+    SilktexWindow *self = SILKTEX_WINDOW(user_data);
+    save_window_state(self);
+    /* GTK's inhibitor holds a ref, which would keep the window and its timers alive. */
+    set_quit_inhibit(self, FALSE);
+    gtk_window_destroy(GTK_WINDOW(self));
+    return G_SOURCE_REMOVE;
+}
+
+/* Deferred so the alert dialog that led here is gone before its window is. */
+static void destroy_window_later(SilktexWindow *self)
+{
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, destroy_window_idle, g_object_ref(self),
+                    g_object_unref);
+}
+
+static void save_all_and_close(SilktexWindow *self);
+
+static void on_saved_for_window_close(SilktexWindow *self, AdwTabPage *page, gboolean saved)
+{
+    (void)page;
+    if (saved)
+        save_all_and_close(self);
+    else
+        self->close_pending = FALSE;
+}
+
+/* Saves one document at a time; the first cancel or error keeps the window open. */
+static void save_all_and_close(SilktexWindow *self)
+{
+    AdwTabPage *page = first_modified_page(self);
+    if (page == NULL) {
+        destroy_window_later(self);
+        return;
+    }
+    adw_tab_view_set_selected_page(self->tab_view, page);
+    save_page(self, page, FALSE, on_saved_for_window_close);
+}
+
+static void on_window_close_dialog_response(AdwAlertDialog *dialog, const char *response,
+                                            gpointer user_data)
+{
+    (void)dialog;
+    SilktexWindow *self = SILKTEX_WINDOW(user_data);
+
+    if (g_strcmp0(response, "save") == 0)
+        save_all_and_close(self);
+    else if (g_strcmp0(response, "discard") == 0)
+        destroy_window_later(self);
+    else
+        self->close_pending = FALSE;
+}
+
+static gboolean silktex_window_close_request(GtkWindow *window)
+{
+    SilktexWindow *self = SILKTEX_WINDOW(window);
+    if (self->close_pending) return GDK_EVENT_STOP;
+
+    int unsaved = 0;
+    g_autoptr(GString) names = g_string_new(NULL);
+    guint n = adw_tab_view_get_n_pages(self->tab_view);
+    for (guint i = 0; i < n; i++) {
+        SilktexEditor *editor =
+            silktex_window_editor_for_page(adw_tab_view_get_nth_page(self->tab_view, i));
+        if (editor == NULL || !silktex_editor_get_modified(editor)) continue;
+        g_autofree char *base = silktex_editor_get_basename(editor);
+        g_string_append_printf(names, "\n• %s", base);
+        unsaved++;
+    }
+
+    if (unsaved == 0) {
+        save_window_state(self);
+        return GTK_WINDOW_CLASS(silktex_window_parent_class)->close_request(window);
+    }
+
+    g_autofree char *body = g_strdup_printf(
+        g_dngettext(GETTEXT_PACKAGE,
+                    "This document has unsaved changes that will be lost if you don’t save it:\n%s",
+                    "These documents have unsaved changes that will be lost if you don’t save "
+                    "them:\n%s",
+                    (gulong)unsaved),
+        names->str);
+    AdwAlertDialog *dlg = new_unsaved_changes_dialog(body, unsaved > 1 ? _("Save All") : _("Save"));
+    g_signal_connect(dlg, "response", G_CALLBACK(on_window_close_dialog_response), self);
+    self->close_pending = TRUE;
+    adw_dialog_present(ADW_DIALOG(dlg), GTK_WIDGET(self));
+    return GDK_EVENT_STOP;
+}
+
+static void on_page_detached(AdwTabView *view, AdwTabPage *page, int position, gpointer user_data)
+{
+    SilktexWindow *self = SILKTEX_WINDOW(user_data);
+    set_quit_inhibit(self, first_modified_page(self) != NULL);
 }
 
 static const GActionEntry win_actions[] = {
@@ -1358,9 +1669,16 @@ static void silktex_window_dispose(GObject *object)
 
     self->current_toast = NULL;
 
+    /* Tearing down the tabs would otherwise call back into a half-disposed
+     * window and even start new timers. */
+    g_signal_handlers_disconnect_by_data(self->tab_view, self);
+
     silktex_collab_shutdown();
 
-    if (self->compiler) silktex_compiler_stop(self->compiler);
+    if (self->compiler) {
+        g_signal_handlers_disconnect_by_data(self->compiler, self);
+        silktex_compiler_stop(self->compiler);
+    }
     /* Git dialog widgets may still exist — null pointers so async callbacks
      * never dereference freed children if dispose races a GTask completion. */
     self->git_branch_label = NULL;
@@ -1384,6 +1702,7 @@ static void silktex_window_class_init(SilktexWindowClass *klass)
     GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
 
     object_class->dispose = silktex_window_dispose;
+    GTK_WINDOW_CLASS(klass)->close_request = silktex_window_close_request;
 
     gtk_widget_class_set_template_from_resource(widget_class, "/app/silktex/main.ui");
 
@@ -1436,21 +1755,20 @@ void silktex_window_install_chrome_css(void)
         ".silktex-sidebar-pane {"
         "  box-shadow: -1px 0 0 0 @borders, -1px 0 4px alpha(black, 0.2);"
         "}"
-        "revealer.silktex-compile-log {"
-        "  box-shadow: none;"
-        "  border: none;"
-        "}"
-        "revealer.silktex-compile-log > * {"
-        "  box-shadow: none;"
-        "  border: none;"
-        "}"
-        "revealer.silktex-compile-log.error {"
+        ".silktex-compile-log.error {"
         "  outline: 2px solid @error_color;"
         "  outline-offset: -2px;"
         "}"
-        "togglebutton.error {"
+        "button.error {"
         "  color: @error_color;"
         "}"
+#ifdef __APPLE__
+        /* GTK rounds the label position down; with the metrics of the macOS system font, button
+         * text ends up one pixel above the optical centre. */
+        "button label {"
+        "  transform: translateY(1px);"
+        "}"
+#endif
         /* Remove top/bottom undershoot and overshoot shadows from the editor scroll pane. */
         ".silktex-editor-scroller undershoot.top,"
         ".silktex-editor-scroller undershoot.bottom,"
@@ -1473,12 +1791,21 @@ void silktex_window_install_chrome_css(void)
         ".collab-online-icon {"
         "  color: @accent_color;"
         "}"
-        /* Collab: peer-count badge pill */
+        /* Collab: profile pictures, overlapping in the header bar */
+        ".collab-avatars avatar {"
+        "  box-shadow: 0 0 0 2px @window_bg_color;"
+        "}"
+        ".collab-avatars > :not(:first-child) {"
+        "  margin-left: -5px;"
+        "}"
+        ".collab-avatars {"
+        "  margin-left: 3px;"
+        "}"
+        /* Collab: number of people without an avatar */
         ".collab-badge {"
-        "  background-color: @accent_bg_color;"
-        "  color: @accent_fg_color;"
+        "  background-color: alpha(currentColor, 0.15);"
         "  border-radius: 100px;"
-        "  padding: 1px 4px;"
+        "  padding: 1px 5px;"
         "  min-width: 14px;"
         "  font-size: 8pt;"
         "  font-weight: bold;"
@@ -1560,9 +1887,6 @@ static void silktex_window_init(SilktexWindow *self)
     gtk_box_append(self->preview_box, GTK_WIDGET(self->preview));
     silktex_window_apply_preview_theme(self);
 
-    if (self->editor_paned)
-        gtk_paned_set_position(self->editor_paned, 400);
-
     g_signal_connect(self->preview, "notify::page", G_CALLBACK(on_preview_page_changed), self);
     g_signal_connect(self->preview, "notify::n-pages", G_CALLBACK(on_preview_page_changed), self);
     g_signal_connect(self->preview, "notify::zoom", G_CALLBACK(on_preview_zoom_changed), self);
@@ -1600,6 +1924,15 @@ static void silktex_window_init(SilktexWindow *self)
     g_signal_connect(self, "notify::width", G_CALLBACK(on_window_width_changed), self);
     g_signal_connect(self->tab_view, "notify::selected-page", G_CALLBACK(on_tab_changed), self);
     g_signal_connect(self->tab_view, "close-page", G_CALLBACK(on_close_page), self);
+    g_signal_connect(self->tab_view, "page-detached", G_CALLBACK(on_page_detached), self);
+
+    int width = config_get_integer("Interface", "mainwindow_w");
+    int height = config_get_integer("Interface", "mainwindow_h");
+    if (width > 0 && height > 0) {
+        gtk_window_set_default_size(GTK_WINDOW(self), width, height);
+        gtk_paned_set_position(self->editor_paned, width / 2);
+    }
+    if (config_get_boolean("Interface", "mainwindow_max")) gtk_window_maximize(GTK_WINDOW(self));
 
     self->auto_compile = config_get_boolean("Compile", "auto_compile");
     silktex_window_restart_autosave_timer(self);
@@ -1652,6 +1985,7 @@ static void silktex_window_init(SilktexWindow *self)
         {"win.open", "<Control>o"},
         {"win.save", "<Control>s"},
         {"win.save-as", "<Control><Shift>s"},
+        {"win.close-tab", "<Control>w"},
         {"win.undo", "<Control>z"},
         {"win.redo", "<Control><Shift>z"},
         {"win.compile", "<Control>Return"},
@@ -1699,20 +2033,55 @@ SilktexWindow *silktex_window_new(AdwApplication *app)
     return g_object_new(SILKTEX_TYPE_WINDOW, "application", app, NULL);
 }
 
+static AdwTabPage *page_for_file(SilktexWindow *self, GFile *file)
+{
+    guint n = adw_tab_view_get_n_pages(self->tab_view);
+    for (guint i = 0; i < n; i++) {
+        AdwTabPage *page = adw_tab_view_get_nth_page(self->tab_view, i);
+        SilktexEditor *editor = silktex_window_editor_for_page(page);
+        const char *filename = editor ? silktex_editor_get_filename(editor) : NULL;
+        if (filename == NULL) continue;
+        g_autoptr(GFile) open_file = g_file_new_for_path(filename);
+        if (g_file_equal(open_file, file)) return page;
+    }
+    return NULL;
+}
+
 void silktex_window_open_file(SilktexWindow *self, GFile *file)
 {
     g_return_if_fail(SILKTEX_IS_WINDOW(self));
     g_return_if_fail(G_IS_FILE(file));
 
+    /* Two buffers for one file would overwrite each other's changes. */
+    AdwTabPage *open_page = page_for_file(self, file);
+    if (open_page != NULL) {
+        adw_tab_view_set_selected_page(self->tab_view, open_page);
+        silktex_window_focus_active_editor(self);
+        return;
+    }
+
     SilktexEditor *editor = silktex_editor_new();
-    silktex_editor_load_file(editor, file);
+    GError *error = NULL;
+    if (!silktex_editor_load_file(editor, file, &error)) {
+        show_file_error(self, file, error);
+        g_error_free(error);
+        g_object_unref(editor);
+        return;
+    }
+
+    /* An untouched "Untitled" tab makes room for the opened file. */
+    AdwTabPage *placeholder = adw_tab_view_get_selected_page(self->tab_view);
+    SilktexEditor *previous = silktex_window_editor_for_page(placeholder);
+    if (previous == NULL || silktex_editor_get_filename(previous) != NULL ||
+        silktex_editor_get_modified(previous) || silktex_collab_is_bound_editor(previous))
+        placeholder = NULL;
 
     GtkWidget *page_widget = silktex_window_create_editor_page(self, editor);
     AdwTabPage *page = adw_tab_view_append(self->tab_view, page_widget);
 
-    g_autofree char *basename = silktex_editor_get_basename(editor);
-    adw_tab_page_set_title(page, basename);
+    silktex_window_update_tab_title(self, page, editor);
     adw_tab_view_set_selected_page(self->tab_view, page);
+    if (placeholder != NULL) adw_tab_view_close_page(self->tab_view, placeholder);
 
     g_object_unref(editor);
 
@@ -1723,6 +2092,27 @@ void silktex_window_open_file(SilktexWindow *self, GFile *file)
         silktex_window_restart_compile_timer(self);
     }
     silktex_window_git_refresh_state(self);
+}
+
+void silktex_window_reload_unmodified(SilktexWindow *self)
+{
+    guint n = adw_tab_view_get_n_pages(self->tab_view);
+    for (guint i = 0; i < n; i++) {
+        AdwTabPage *page = adw_tab_view_get_nth_page(self->tab_view, i);
+        SilktexEditor *editor = silktex_window_editor_for_page(page);
+        const char *filename = editor ? silktex_editor_get_filename(editor) : NULL;
+        if (filename == NULL || silktex_editor_get_modified(editor) ||
+            silktex_collab_is_bound_editor(editor))
+            continue;
+
+        g_autofree char *on_disk = NULL;
+        g_autofree char *text = silktex_editor_get_text(editor);
+        if (!g_file_get_contents(filename, &on_disk, NULL, NULL) || g_str_equal(on_disk, text))
+            continue;
+
+        g_autoptr(GFile) file = g_file_new_for_path(filename);
+        reload_editor(self, editor, file);
+    }
 }
 
 static char *find_default_template_path(void)
@@ -1751,6 +2141,8 @@ void silktex_window_new_tab(SilktexWindow *self)
         g_autofree char *text = NULL;
         if (g_file_get_contents(template_path, &text, NULL, NULL))
             silktex_editor_set_text(editor, text, -1);
+        /* The untouched template is nothing the user could lose. */
+        silktex_editor_set_modified(editor, FALSE);
     }
 
     GtkWidget *page_widget = silktex_window_create_editor_page(self, editor);
@@ -1793,22 +2185,35 @@ static void on_current_toast_dismissed(AdwToast *toast, gpointer user_data)
 
 /*
  * Replace any visible toast — avoids stacking multiple AdwToast overlays
- * for rapid-fire errors (e.g. compile retries).
+ * for rapid-fire errors (e.g. compile retries). A timeout of 0 keeps the
+ * toast until it is dismissed; button_label may be NULL.
  */
 
-void silktex_window_show_toast(SilktexWindow *self, const char *message)
+static void show_toast_full(SilktexWindow *self, const char *message, const char *button_label,
+                            const char *action_name, guint timeout)
 {
-    g_return_if_fail(SILKTEX_IS_WINDOW(self));
-
     if (self->current_toast != NULL) {
         adw_toast_dismiss(self->current_toast);
         self->current_toast = NULL;
     }
 
-    AdwToast *toast = adw_toast_new(message);
-    adw_toast_set_timeout(toast, 3);
+    AdwToast *toast = adw_toast_new("");
+    /* Messages contain file names and error texts, which are not Pango markup. */
+    adw_toast_set_use_markup(toast, FALSE);
+    adw_toast_set_title(toast, message);
+    adw_toast_set_timeout(toast, timeout);
     adw_toast_set_priority(toast, ADW_TOAST_PRIORITY_HIGH);
+    if (button_label != NULL) {
+        adw_toast_set_button_label(toast, button_label);
+        adw_toast_set_action_name(toast, action_name);
+    }
     g_signal_connect(toast, "dismissed", G_CALLBACK(on_current_toast_dismissed), self);
     self->current_toast = toast;
     adw_toast_overlay_add_toast(self->toast_overlay, toast);
+}
+
+void silktex_window_show_toast(SilktexWindow *self, const char *message)
+{
+    g_return_if_fail(SILKTEX_IS_WINDOW(self));
+    show_toast_full(self, message, NULL, NULL, 3);
 }

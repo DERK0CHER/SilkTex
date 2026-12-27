@@ -25,6 +25,6 @@ data-encoding = "2"
 
 [profile.release]
 # Turn silent integer wraparound (e.g. offset arithmetic on untrusted input) into a
-# panic instead of a wrong result. Deliberately NOT panic = "abort": the update task
-# is isolated by tokio, and aborting would kill the whole collaboration session.
+# panic instead of a wrong result. A panic ends this process only; the editor notices
+# that, ends the session and keeps the document.
 overflow-checks = true

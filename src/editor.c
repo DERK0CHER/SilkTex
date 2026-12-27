@@ -5,12 +5,12 @@
  */
 
 #include "editor.h"
+#include "editor-view.h"
 #include "style-schemes.h"
 #include "configfile.h"
 #include "constants.h"
 #include "i18n.h"
 #include <glib/gstdio.h>
-#include <sys/stat.h>
 #include <errno.h>
 
 struct _SilktexEditor {
@@ -19,14 +19,12 @@ struct _SilktexEditor {
     GtkSourceView *view;
     GtkSourceBuffer *buffer;
     GtkSourceStyleSchemeManager *style_manager;
-    GtkCssProvider *css_provider;
 
     char *filename;
     char *workfile;
     char *pdffile;
-    char *fdname;
-    int workfd;
-    time_t last_modtime;
+    char *workdir;
+    char *etag; /* of filename when it was last loaded or saved; NULL to skip the check */
 
     GtkTextTag *error_tag;
     GtkTextTag *search_tag;
@@ -42,6 +40,9 @@ struct _SilktexEditor {
 
 /* Shared zoom delta across all editor instances — zooming is always global. */
 static int font_zoom_delta = 0;
+
+/* One font rule for all editors: they share the style class and the settings. */
+static GtkCssProvider *font_css_provider = NULL;
 
 G_DEFINE_FINAL_TYPE (SilktexEditor, silktex_editor, G_TYPE_OBJECT)
 
@@ -72,63 +73,69 @@ static void on_buffer_changed(GtkTextBuffer *buffer, gpointer user_data)
 {
     SilktexEditor *self = SILKTEX_EDITOR(user_data);
     g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
-    g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MODIFIED]);
+}
+
+static void on_buffer_modified_changed(GtkTextBuffer *buffer, gpointer user_data)
+{
+    g_object_notify_by_pspec(G_OBJECT(user_data), properties[PROP_MODIFIED]);
 }
 
 static void silktex_editor_init_workfile(SilktexEditor *self)
 {
-    /* Workfile uses a random mkstemp name (no leading dot — openout_any=p
-     * rejects dot-prefixed filenames) so simultaneous tabs never collide. */
+    /* Each editor compiles in a private directory with a random name (no leading dot —
+     * openout_any=p rejects dot-prefixed filenames): simultaneous tabs never collide, not even
+     * with the .aux files of \include'd chapters, and nothing TeX wrote is left behind. */
     g_autofree char *tmpdir = silktex_editor_get_tmpdir();
-    if (!g_file_test(tmpdir, G_FILE_TEST_IS_DIR)) {
-        g_mkdir_with_parents(tmpdir, 0700);
+    g_mkdir_with_parents(tmpdir, 0700);
+
+    self->workdir = g_build_filename(tmpdir, "silktex_XXXXXX", NULL);
+    if (g_mkdtemp(self->workdir) == NULL) {
+        g_warning("Failed to create work directory %s: %s", self->workdir, g_strerror(errno));
+        g_clear_pointer(&self->workdir, g_free);
+        return;
     }
 
-    self->fdname = g_build_filename(tmpdir, "silktex_XXXXXX", NULL);
-    self->workfd = g_mkstemp(self->fdname);
-    if (self->workfd < 0)
-        g_warning("Failed to create workfile %s: %s", self->fdname, g_strerror(errno));
+    g_autofree char *name = g_path_get_basename(self->workdir);
+    self->workfile = g_strdup_printf("%s/%s.tex", self->workdir, name);
+    self->pdffile = g_strdup_printf("%s/%s.pdf", self->workdir, name);
+}
 
-    self->workfile = g_strdup_printf("%s.tex", self->fdname);
-    self->pdffile = g_strdup_printf("%s.pdf", self->fdname);
+static void remove_directory(const char *path)
+{
+    GDir *dir = g_dir_open(path, 0, NULL);
+    const char *name;
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+        g_autofree char *child = g_build_filename(path, name, NULL);
+        if (g_file_test(child, G_FILE_TEST_IS_DIR) && !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
+            remove_directory(child);
+        else
+            g_unlink(child);
+    }
+    g_clear_pointer(&dir, g_dir_close);
+    g_rmdir(path);
 }
 
 static void silktex_editor_cleanup_workfile(SilktexEditor *self)
 {
-    if (self->workfd >= 0) {
-        close(self->workfd);
-        self->workfd = -1;
-    }
-
-    if (self->fdname) {
-        g_remove(self->fdname);
-        g_clear_pointer(&self->fdname, g_free);
-    }
-    if (self->workfile) {
-        g_remove(self->workfile);
-        g_clear_pointer(&self->workfile, g_free);
-    }
-    if (self->pdffile) {
-        g_remove(self->pdffile);
-        g_clear_pointer(&self->pdffile, g_free);
-    }
+    if (self->workdir) remove_directory(self->workdir);
+    g_clear_pointer(&self->workdir, g_free);
+    g_clear_pointer(&self->workfile, g_free);
+    g_clear_pointer(&self->pdffile, g_free);
 }
 
 static void silktex_editor_dispose(GObject *object)
 {
     SilktexEditor *self = SILKTEX_EDITOR(object);
 
-    if (self->css_provider && gdk_display_get_default())
-        gtk_style_context_remove_provider_for_display(gdk_display_get_default(),
-                                                      GTK_STYLE_PROVIDER(self->css_provider));
-    g_clear_object(&self->css_provider);
-    if (self->buffer) g_signal_handlers_disconnect_by_func(self->buffer, on_buffer_changed, self);
+    if (self->buffer) g_signal_handlers_disconnect_by_data(self->buffer, self);
     g_clear_object(&self->buffer);
+    g_clear_object(&self->view);
     g_clear_object(&self->error_tag);
     g_clear_object(&self->search_tag);
     g_clear_pointer(&self->filename, g_free);
     g_clear_pointer(&self->search_term, g_free);
     g_clear_pointer(&self->font_family, g_free);
+    g_clear_pointer(&self->etag, g_free);
 
     silktex_editor_cleanup_workfile(self);
 
@@ -167,11 +174,11 @@ static void silktex_editor_class_init(SilktexEditorClass *klass)
 
 static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer ud)
 {
-    SilktexEditor *self = SILKTEX_EDITOR(ud);
+    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
     GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(ctrl));
     if (!(state & GDK_SHIFT_MASK)) return GDK_EVENT_PROPAGATE;
 
-    GtkAdjustment *hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(self->view));
+    GtkAdjustment *hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
     if (!hadj) return GDK_EVENT_PROPAGATE;
 
     double step  = gtk_adjustment_get_step_increment(hadj);
@@ -184,14 +191,12 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
 
 static void silktex_editor_init(SilktexEditor *self)
 {
-    self->workfd = -1;
-
     GtkSourceLanguageManager *lm = gtk_source_language_manager_get_default();
     GtkSourceLanguage *lang = gtk_source_language_manager_get_language(lm, "latex");
 
     self->buffer = gtk_source_buffer_new_with_language(lang);
     gtk_source_buffer_set_highlight_matching_brackets(self->buffer, TRUE);
-    self->view = GTK_SOURCE_VIEW(gtk_source_view_new_with_buffer(self->buffer));
+    self->view = g_object_ref_sink(GTK_SOURCE_VIEW(silktex_editor_view_new(self->buffer)));
     self->style_manager = gtk_source_style_scheme_manager_get_default();
 
     gtk_source_view_set_show_line_numbers(self->view, TRUE);
@@ -204,14 +209,13 @@ static void silktex_editor_init(SilktexEditor *self)
     gtk_widget_set_vexpand(GTK_WIDGET(self->view), TRUE);
     gtk_widget_set_hexpand(GTK_WIDGET(self->view), TRUE);
 
-    self->css_provider = gtk_css_provider_new();
     gtk_widget_add_css_class(GTK_WIDGET(self->view), "silktex-editor");
 
     GtkEventControllerScroll *scroll_ctrl = GTK_EVENT_CONTROLLER_SCROLL(
         gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL));
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(scroll_ctrl), GTK_PHASE_CAPTURE);
     gtk_widget_add_controller(GTK_WIDGET(self->view), GTK_EVENT_CONTROLLER(scroll_ctrl));
-    g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_scroll), self);
+    g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_scroll), NULL);
 
     GtkSourceStyleScheme *scheme =
         gtk_source_style_scheme_manager_get_scheme(self->style_manager, "Adwaita");
@@ -228,6 +232,8 @@ static void silktex_editor_init(SilktexEditor *self)
     gtk_text_tag_table_add(tag_table, self->search_tag);
 
     g_signal_connect(self->buffer, "changed", G_CALLBACK(on_buffer_changed), self);
+    g_signal_connect(self->buffer, "modified-changed", G_CALLBACK(on_buffer_modified_changed),
+                     self);
 
     silktex_editor_init_workfile(self);
 }
@@ -255,16 +261,7 @@ void silktex_editor_set_filename(SilktexEditor *self, const char *filename)
 
     g_free(self->filename);
     self->filename = g_strdup(filename);
-
-    silktex_editor_cleanup_workfile(self);
-    silktex_editor_init_workfile(self);
-
-    if (filename != NULL) {
-        struct stat attr;
-        if (stat(filename, &attr) == 0) {
-            self->last_modtime = attr.st_mtime;
-        }
-    }
+    silktex_editor_ignore_disk_changes(self);
 }
 
 const char *silktex_editor_get_filename(SilktexEditor *self)
@@ -283,35 +280,41 @@ char *silktex_editor_get_basename(SilktexEditor *self)
     return g_strdup(_("Untitled"));
 }
 
-void silktex_editor_load_file(SilktexEditor *self, GFile *file)
+gboolean silktex_editor_load_file(SilktexEditor *self, GFile *file, GError **error)
 {
-    g_return_if_fail(SILKTEX_IS_EDITOR(self));
-    g_return_if_fail(G_IS_FILE(file));
+    g_return_val_if_fail(SILKTEX_IS_EDITOR(self), FALSE);
+    g_return_val_if_fail(G_IS_FILE(file), FALSE);
 
-    GError *error = NULL;
-    char *contents = NULL;
+    g_autofree char *path = g_file_get_path(file);
+    g_autofree char *contents = NULL;
+    g_autofree char *etag = NULL;
     gsize length = 0;
 
-    if (!g_file_load_contents(file, NULL, &contents, &length, NULL, &error)) {
-        g_warning("Failed to load file: %s", error->message);
-        g_error_free(error);
-        return;
-    }
+    if (!g_file_load_contents(file, NULL, &contents, &length, &etag, error)) return FALSE;
 
     if (!g_utf8_validate(contents, length, NULL)) {
-        g_warning("Failed to load file: contents are not valid UTF-8");
-        g_free(contents);
-        return;
+        g_autofree char *name = g_file_get_parse_name(file);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    _("%s is not UTF-8 encoded text. Convert it to UTF-8 to open it."), name);
+        return FALSE;
     }
 
-    char *path = g_file_get_path(file);
+    /* Keep cursor and build files when the same document is only read again. */
+    gboolean reload = path != NULL && g_strcmp0(path, self->filename) == 0;
+    int line = reload ? silktex_editor_get_cursor_line(self) : 0;
+    if (!reload) {
+        silktex_editor_cleanup_workfile(self);
+        silktex_editor_init_workfile(self);
+    }
+
     silktex_editor_set_filename(self, path);
-    g_free(path);
+    self->etag = g_steal_pointer(&etag);
 
     silktex_editor_set_text(self, contents, (gssize)length);
     gtk_text_buffer_set_modified(GTK_TEXT_BUFFER(self->buffer), FALSE);
+    if (line > 0) silktex_editor_goto_line(self, line);
 
-    g_free(contents);
+    return TRUE;
 }
 
 gboolean silktex_editor_save_file(SilktexEditor *self, GFile *file, GError **error)
@@ -320,17 +323,27 @@ gboolean silktex_editor_save_file(SilktexEditor *self, GFile *file, GError **err
     g_return_val_if_fail(G_IS_FILE(file), FALSE);
 
     g_autofree char *text = silktex_editor_get_text(self);
+    g_autofree char *path = g_file_get_path(file);
+    g_autofree char *new_etag = NULL;
 
-    gboolean result = g_file_replace_contents(file, text, strlen(text), NULL, FALSE,
-                                              G_FILE_CREATE_NONE, NULL, NULL, error);
-    if (result) {
-        char *path = g_file_get_path(file);
-        silktex_editor_set_filename(self, path);
-        g_free(path);
-        gtk_text_buffer_set_modified(GTK_TEXT_BUFFER(self->buffer), FALSE);
-    }
+    /* For any other target than our own file, the file dialog has asked about overwriting. */
+    const char *etag = g_strcmp0(path, self->filename) == 0 ? self->etag : NULL;
 
-    return result;
+    if (!g_file_replace_contents(file, text, strlen(text), etag, FALSE, G_FILE_CREATE_NONE,
+                                 &new_etag, NULL, error))
+        return FALSE;
+
+    silktex_editor_set_filename(self, path);
+    self->etag = g_steal_pointer(&new_etag);
+    gtk_text_buffer_set_modified(GTK_TEXT_BUFFER(self->buffer), FALSE);
+
+    return TRUE;
+}
+
+void silktex_editor_ignore_disk_changes(SilktexEditor *self)
+{
+    g_return_if_fail(SILKTEX_IS_EDITOR(self));
+    g_clear_pointer(&self->etag, g_free);
 }
 
 void silktex_editor_set_text(SilktexEditor *self, const char *text, gssize len)
@@ -414,6 +427,8 @@ static void editor_apply_font_css(SilktexEditor *self)
 {
     double base = self->base_font_size_pt > 0 ? self->base_font_size_pt
                                               : (font_zoom_delta != 0 ? 11.0 : 0.0);
+    /* Do not count zoom steps below the minimum size: zooming back in would seem dead. */
+    if (base > 0) font_zoom_delta = MAX(font_zoom_delta, (int)(6.0 - base));
     GString *s = g_string_new(".silktex-editor {");
     if (self->font_family && *self->font_family)
         g_string_append_printf(s, " font-family: \"%s\";", self->font_family);
@@ -423,10 +438,13 @@ static void editor_apply_font_css(SilktexEditor *self)
     }
     g_string_append(s, " }");
     g_autofree char *css = g_string_free(s, FALSE);
-    gtk_css_provider_load_from_string(self->css_provider, css);
-    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-                                               GTK_STYLE_PROVIDER(self->css_provider),
-                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    if (font_css_provider == NULL) {
+        font_css_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+                                                   GTK_STYLE_PROVIDER(font_css_provider),
+                                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    gtk_css_provider_load_from_string(font_css_provider, css);
 }
 
 void silktex_editor_set_font(SilktexEditor *self, const char *font_desc)
@@ -491,9 +509,8 @@ void silktex_editor_apply_textstyle(SilktexEditor *self, const char *style_type)
     g_return_if_fail(SILKTEX_IS_EDITOR(self));
 
     GtkTextIter start, end;
-    if (!gtk_text_buffer_get_selection_bounds(GTK_TEXT_BUFFER(self->buffer), &start, &end)) {
-        return;
-    }
+    gboolean has_selection =
+        gtk_text_buffer_get_selection_bounds(GTK_TEXT_BUFFER(self->buffer), &start, &end);
 
     int selected = -1;
     int num_styles = G_N_ELEMENTS(style_commands);
@@ -514,6 +531,22 @@ void silktex_editor_apply_textstyle(SilktexEditor *self, const char *style_type)
     gtk_text_buffer_delete(GTK_TEXT_BUFFER(self->buffer), &start, &end);
     gtk_text_buffer_insert(GTK_TEXT_BUFFER(self->buffer), &start, new_text, -1);
     gtk_text_buffer_end_user_action(GTK_TEXT_BUFFER(self->buffer));
+
+    /* Without a selection, leave the cursor between the braces to type the styled text. */
+    if (!has_selection) {
+        gtk_text_iter_backward_chars(&start, (int)strlen(style_commands[selected][2]));
+        gtk_text_buffer_place_cursor(GTK_TEXT_BUFFER(self->buffer), &start);
+    }
+}
+
+static gboolean preamble_loads_package(const GtkTextIter *start, const GtkTextIter *end,
+                                       const char *package)
+{
+    g_autofree char *preamble = gtk_text_iter_get_text(start, end);
+    g_autofree char *name = g_regex_escape_string(package, -1);
+    g_autofree char *pattern = g_strdup_printf(
+        "^[^%%\\n]*\\\\usepackage\\s*(\\[[^]]*\\])?\\s*\\{([^}]*,)?\\s*%s\\s*[,}]", name);
+    return g_regex_match_simple(pattern, preamble, G_REGEX_MULTILINE, 0);
 }
 
 void silktex_editor_insert_package(SilktexEditor *self, const char *package, const char *options)
@@ -531,59 +564,92 @@ void silktex_editor_insert_package(SilktexEditor *self, const char *package, con
     gtk_text_buffer_get_start_iter(GTK_TEXT_BUFFER(self->buffer), &start);
 
     if (gtk_text_iter_forward_search(&start, "\\begin{document}", 0, &mstart, &mend, NULL)) {
+        if (preamble_loads_package(&start, &mstart, package)) return;
         gtk_text_buffer_begin_user_action(GTK_TEXT_BUFFER(self->buffer));
         gtk_text_buffer_insert(GTK_TEXT_BUFFER(self->buffer), &mstart, pkg_str, -1);
         gtk_text_buffer_end_user_action(GTK_TEXT_BUFFER(self->buffer));
     }
 }
 
-void silktex_editor_search(SilktexEditor *self, const char *term, gboolean backwards,
-                           gboolean whole_word, gboolean match_case)
+/* gtk_text_iter_starts_word() alone would never accept a term like "\section", because the
+ * backslash does not start a word. */
+static gboolean is_whole_word(const GtkTextIter *start, const GtkTextIter *end)
 {
-    g_return_if_fail(SILKTEX_IS_EDITOR(self));
+    return (!gtk_text_iter_inside_word(start) || gtk_text_iter_starts_word(start)) &&
+           (!gtk_text_iter_inside_word(end) || gtk_text_iter_starts_word(end));
+}
 
+/* Select the first match from @from on; if there is none, start over from the other end. */
+static gboolean search_from(SilktexEditor *self, GtkTextIter from, gboolean go_back)
+{
+    if (self->search_term == NULL || !*self->search_term) return FALSE;
+
+    GtkTextSearchFlags flags = 0;
+    if (!self->search_match_case) flags |= GTK_TEXT_SEARCH_CASE_INSENSITIVE;
+
+    for (int pass = 0; pass < 2; pass++) {
+        GtkTextIter mstart, mend;
+        while (go_back ? gtk_text_iter_backward_search(&from, self->search_term, flags, &mstart,
+                                                       &mend, NULL)
+                       : gtk_text_iter_forward_search(&from, self->search_term, flags, &mstart,
+                                                      &mend, NULL)) {
+            if (!self->search_whole_word || is_whole_word(&mstart, &mend)) {
+                gtk_text_buffer_select_range(GTK_TEXT_BUFFER(self->buffer), &mstart, &mend);
+                silktex_editor_scroll_to_cursor(self);
+                return TRUE;
+            }
+            from = go_back ? mstart : mend;
+        }
+
+        if (go_back)
+            gtk_text_buffer_get_end_iter(GTK_TEXT_BUFFER(self->buffer), &from);
+        else
+            gtk_text_buffer_get_start_iter(GTK_TEXT_BUFFER(self->buffer), &from);
+    }
+    return FALSE;
+}
+
+static void set_search_params(SilktexEditor *self, const char *term, gboolean backwards,
+                              gboolean whole_word, gboolean match_case)
+{
     g_free(self->search_term);
     self->search_term = g_strdup(term);
     self->search_backwards = backwards;
     self->search_whole_word = whole_word;
     self->search_match_case = match_case;
-
-    silktex_editor_search_next(self, FALSE);
 }
 
-void silktex_editor_search_next(SilktexEditor *self, gboolean backwards)
+gboolean silktex_editor_search(SilktexEditor *self, const char *term, gboolean backwards,
+                               gboolean whole_word, gboolean match_case)
 {
-    g_return_if_fail(SILKTEX_IS_EDITOR(self));
+    g_return_val_if_fail(SILKTEX_IS_EDITOR(self), FALSE);
 
-    if (self->search_term == NULL || !*self->search_term) return;
+    set_search_params(self, term, backwards, whole_word, match_case);
 
-    GtkTextIter current, mstart, mend;
-    GtkTextMark *mark = gtk_text_buffer_get_insert(GTK_TEXT_BUFFER(self->buffer));
-    gtk_text_buffer_get_iter_at_mark(GTK_TEXT_BUFFER(self->buffer), &current, mark);
+    /* Include a match at the current position, so that typing on extends it. */
+    GtkTextIter from, end;
+    gtk_text_buffer_get_selection_bounds(GTK_TEXT_BUFFER(self->buffer), &from, &end);
+    if (backwards && term) gtk_text_iter_forward_chars(&from, (int)g_utf8_strlen(term, -1));
 
-    GtkTextSearchFlags flags = 0;
-    if (!self->search_match_case) flags |= GTK_TEXT_SEARCH_CASE_INSENSITIVE;
+    return search_from(self, from, backwards);
+}
 
-    gboolean go_back = self->search_backwards ^ backwards;
+gboolean silktex_editor_search_next(SilktexEditor *self, gboolean backwards)
+{
+    g_return_val_if_fail(SILKTEX_IS_EDITOR(self), FALSE);
 
-    if (!go_back) gtk_text_iter_forward_chars(&current, (int)g_utf8_strlen(self->search_term, -1));
+    gboolean go_back = self->search_backwards != backwards;
 
-    while (TRUE) {
-        gboolean found = go_back ? gtk_text_iter_backward_search(&current, self->search_term, flags,
-                                                                 &mstart, &mend, NULL)
-                                 : gtk_text_iter_forward_search(&current, self->search_term, flags,
-                                                                &mstart, &mend, NULL);
+    GtkTextIter start, end;
+    gtk_text_buffer_get_selection_bounds(GTK_TEXT_BUFFER(self->buffer), &start, &end);
+    return search_from(self, go_back ? start : end, go_back);
+}
 
-        if (!found) return;
-
-        if (!self->search_whole_word ||
-            (gtk_text_iter_starts_word(&mstart) && gtk_text_iter_ends_word(&mend))) {
-            gtk_text_buffer_select_range(GTK_TEXT_BUFFER(self->buffer), &mstart, &mend);
-            silktex_editor_scroll_to_cursor(self);
-            return;
-        }
-        current = go_back ? mstart : mend;
-    }
+static gboolean equal_ignoring_case(const char *a, const char *b)
+{
+    g_autofree char *a_folded = g_utf8_casefold(a, -1);
+    g_autofree char *b_folded = g_utf8_casefold(b, -1);
+    return strcmp(a_folded, b_folded) == 0;
 }
 
 void silktex_editor_replace(SilktexEditor *self, const char *term, const char *replacement,
@@ -595,12 +661,21 @@ void silktex_editor_replace(SilktexEditor *self, const char *term, const char *r
     if (gtk_text_buffer_get_selection_bounds(GTK_TEXT_BUFFER(self->buffer), &start, &end)) {
         g_autofree char *selected = gtk_text_iter_get_text(&start, &end);
         gboolean matches =
-            match_case ? g_strcmp0(selected, term) == 0 : g_ascii_strcasecmp(selected, term) == 0;
+            match_case ? g_strcmp0(selected, term) == 0 : equal_ignoring_case(selected, term);
         if (matches) {
             gtk_text_buffer_begin_user_action(GTK_TEXT_BUFFER(self->buffer));
             gtk_text_buffer_delete(GTK_TEXT_BUFFER(self->buffer), &start, &end);
             gtk_text_buffer_insert(GTK_TEXT_BUFFER(self->buffer), &start, replacement, -1);
             gtk_text_buffer_end_user_action(GTK_TEXT_BUFFER(self->buffer));
+
+            /* Go on after (or before) the replacement, never inside it. */
+            if (backwards) {
+                gtk_text_iter_backward_chars(&start, (int)g_utf8_strlen(replacement, -1));
+                gtk_text_buffer_place_cursor(GTK_TEXT_BUFFER(self->buffer), &start);
+            }
+            set_search_params(self, term, backwards, whole_word, match_case);
+            silktex_editor_search_next(self, FALSE);
+            return;
         }
     }
 
@@ -624,7 +699,7 @@ void silktex_editor_replace_all(SilktexEditor *self, const char *term, const cha
 
     gtk_text_buffer_begin_user_action(GTK_TEXT_BUFFER(self->buffer));
     while (gtk_text_iter_forward_search(&start, term, flags, &mstart, &mend, NULL)) {
-        if (!whole_word || (gtk_text_iter_starts_word(&mstart) && gtk_text_iter_ends_word(&mend))) {
+        if (!whole_word || is_whole_word(&mstart, &mend)) {
             gtk_text_buffer_delete(GTK_TEXT_BUFFER(self->buffer), &mstart, &mend);
             gtk_text_buffer_insert(GTK_TEXT_BUFFER(self->buffer), &mstart, replacement, -1);
             start = mstart;
@@ -701,6 +776,7 @@ void silktex_editor_update_workfile(SilktexEditor *self)
     g_autofree char *text = silktex_editor_get_text(self);
     GError *error = NULL;
 
+    g_mkdir_with_parents(self->workdir, 0700); /* ~/.cache may be cleared while we run */
     if (!g_file_set_contents_full(self->workfile, text, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
                                   &error)) {
         g_warning("Failed to update workfile: %s", error->message);

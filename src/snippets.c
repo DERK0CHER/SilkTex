@@ -79,6 +79,15 @@ static gboolean copy_default_snippets(const char *dest)
     return g_file_set_contents(dest, contents, (gssize)len, NULL);
 }
 
+static gboolean is_default_snippets(const char *path)
+{
+    g_autofree char *def = find_default_snippets_path();
+    g_autofree char *a = NULL, *b = NULL;
+    gsize alen = 0, blen = 0;
+    return def && g_file_get_contents(path, &a, &alen, NULL) &&
+           g_file_get_contents(def, &b, &blen, NULL) && alen == blen && memcmp(a, b, alen) == 0;
+}
+
 static void free_accels(GList *accels)
 {
     for (GList *c = accels; c; c = c->next) {
@@ -271,6 +280,18 @@ static gboolean load_json_snippets(SilktexSnippets *self, const char *path)
     return TRUE;
 }
 
+/* Copy a file we could not read as snippets to "snippets.json.bak": the preferences dialog
+ * shows it as empty and would overwrite it on Save. */
+static void backup_unreadable_file(SilktexSnippets *self)
+{
+    g_autofree char *backup = g_strconcat(self->filename, ".bak", NULL);
+    g_autoptr(GError) error = NULL;
+    if (utils_copy_file(self->filename, backup, &error))
+        slog(L_WARNING, "Snippets: %s is not valid, kept a copy in %s\n", self->filename, backup);
+    else
+        slog(L_ERROR, "Snippets: could not back up %s: %s\n", self->filename, error->message);
+}
+
 static void load_snippets_file(SilktexSnippets *self)
 {
     free_slist(self->head);
@@ -289,7 +310,7 @@ static void load_snippets_file(SilktexSnippets *self)
         }
     }
 
-    load_json_snippets(self, self->filename);
+    if (!load_json_snippets(self, self->filename)) backup_unreadable_file(self);
 
     rebuild_accels(self);
 }
@@ -532,6 +553,9 @@ static void sync_group(SnippetState *s, GtkTextBuffer *buf)
         GtkTextIter ms, me;
         gtk_text_buffer_get_iter_at_mark(buf, &ms, h->lmark);
         gtk_text_buffer_get_iter_at_mark(buf, &me, h->rmark);
+        /* Runs on every key release: leave up-to-date mirrors (and the undo stack) alone. */
+        g_autofree char *mirror = gtk_text_iter_get_text(&ms, &me);
+        if (g_strcmp0(mirror, text) == 0) continue;
         gtk_text_buffer_delete(buf, &ms, &me);
         gtk_text_buffer_insert(buf, &ms, text, -1);
     }
@@ -658,6 +682,9 @@ void silktex_snippets_reload(SilktexSnippets *self)
 void silktex_snippets_reset_to_default(SilktexSnippets *self)
 {
     g_return_if_fail(SILKTEX_IS_SNIPPETS(self));
+    g_autofree char *backup = g_strconcat(self->filename, ".bak", NULL);
+    /* Keep the user's snippets, but do not let a second reset replace them with the defaults. */
+    if (!is_default_snippets(self->filename)) g_rename(self->filename, backup);
     g_unlink(self->filename);
     load_snippets_file(self);
 }
@@ -679,6 +706,20 @@ gboolean silktex_snippets_handle_key(SilktexSnippets *self, SilktexEditor *edito
     GtkTextView *view = GTK_TEXT_VIEW(silktex_editor_get_view(editor));
 
     drop_foreign_states(self, buf);
+
+    /* Deactivate when cursor leaves the snippet body. */
+    if (self->active && self->active->holders) {
+        GList *last_node = g_list_last(self->active->holders);
+        if (last_node) {
+            Holder *last_h = last_node->data;
+            GtkTextIter cur_it, bound_it;
+            gtk_text_buffer_get_iter_at_mark(buf, &cur_it, gtk_text_buffer_get_insert(buf));
+            gtk_text_buffer_get_iter_at_mark(buf, &bound_it, last_h->rmark);
+            int cur_off = gtk_text_iter_get_offset(&cur_it);
+            int bound_end = gtk_text_iter_get_offset(&bound_it);
+            if (cur_off < self->active->start_offset || cur_off > bound_end) deactivate(self);
+        }
+    }
 
     if (keyval == GDK_KEY_Escape && self->active) {
         deactivate(self);
@@ -708,6 +749,8 @@ gboolean silktex_snippets_handle_key(SilktexSnippets *self, SilktexEditor *edito
             }
         }
         if (self->active) {
+            /* Fast typists press Tab before the previous key's release has synced its mirrors. */
+            sync_group(self->active, buf);
             if (!goto_next(self->active, buf, view)) deactivate(self);
             return TRUE;
         }
@@ -715,22 +758,9 @@ gboolean silktex_snippets_handle_key(SilktexSnippets *self, SilktexEditor *edito
 
     if ((keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Tab) && (state & GDK_SHIFT_MASK)) {
         if (self->active) {
+            sync_group(self->active, buf);
             if (!goto_prev(self->active, buf, view)) deactivate(self);
             return TRUE;
-        }
-    }
-
-    /* Deactivate when cursor leaves the snippet body. */
-    if (self->active && self->active->holders) {
-        GList *last_node = g_list_last(self->active->holders);
-        if (last_node) {
-            Holder *last_h = last_node->data;
-            GtkTextIter cur_it, bound_it;
-            gtk_text_buffer_get_iter_at_mark(buf, &cur_it, gtk_text_buffer_get_insert(buf));
-            gtk_text_buffer_get_iter_at_mark(buf, &bound_it, last_h->rmark);
-            int cur_off = gtk_text_iter_get_offset(&cur_it);
-            int bound_end = gtk_text_iter_get_offset(&bound_it);
-            if (cur_off < self->active->start_offset || cur_off > bound_end) deactivate(self);
         }
     }
 

@@ -26,22 +26,48 @@ struct _SilktexSearchbar {
     GtkCheckButton *chk_backwards;
 
     SilktexEditor *editor;
+    /* The editor does not know the current term yet: it was searched for in another tab. */
+    gboolean editor_changed;
 };
 
 G_DEFINE_FINAL_TYPE (SilktexSearchbar, silktex_searchbar, GTK_TYPE_WIDGET)
 
-    static void do_search(SilktexSearchbar *self)
+    static void show_found(SilktexSearchbar *self, gboolean found)
     {
-        if (!self->editor) return;
         const char *term = gtk_editable_get_text(GTK_EDITABLE(self->search_entry));
-        if (!term || !*term) return;
+        gboolean failed = !found && *term;
 
-        gboolean backwards = gtk_check_button_get_active(self->chk_backwards);
-        gboolean whole = gtk_check_button_get_active(self->chk_whole);
-        gboolean matchcase = gtk_check_button_get_active(self->chk_case);
-
-        silktex_editor_search(self->editor, term, backwards, whole, matchcase);
+        if (failed)
+            gtk_widget_add_css_class(self->search_entry, "error");
+        else
+            gtk_widget_remove_css_class(self->search_entry, "error");
+        gtk_accessible_update_state(
+            GTK_ACCESSIBLE(self->search_entry), GTK_ACCESSIBLE_STATE_INVALID,
+            failed ? GTK_ACCESSIBLE_INVALID_TRUE : GTK_ACCESSIBLE_INVALID_FALSE, -1);
     }
+
+static void do_search(SilktexSearchbar *self)
+{
+    if (!self->editor) return;
+    const char *term = gtk_editable_get_text(GTK_EDITABLE(self->search_entry));
+
+    gboolean backwards = gtk_check_button_get_active(self->chk_backwards);
+    gboolean whole = gtk_check_button_get_active(self->chk_whole);
+    gboolean matchcase = gtk_check_button_get_active(self->chk_case);
+
+    self->editor_changed = FALSE;
+    show_found(self, silktex_editor_search(self->editor, term, backwards, whole, matchcase));
+}
+
+/* @reverse: against the direction chosen with the "Backwards" option. */
+static void find_next(SilktexSearchbar *self, gboolean reverse)
+{
+    if (!self->editor) return;
+    if (self->editor_changed)
+        do_search(self);
+    else
+        show_found(self, silktex_editor_search_next(self->editor, reverse));
+}
 
 static void on_search_changed(GtkEditable *e, gpointer ud)
 {
@@ -57,50 +83,18 @@ static void on_search_opt_changed(GObject *obj, GParamSpec *pspec, gpointer ud)
 
 static void on_search_activate(GtkEntry *e, gpointer ud)
 {
-    SilktexSearchbar *self = SILKTEX_SEARCHBAR(ud);
     (void)e;
-    if (!self->editor) return;
-    silktex_editor_search_next(self->editor, gtk_check_button_get_active(self->chk_backwards));
-}
-
-static gboolean on_search_entry_key_capture(GtkEventControllerKey *ctrl, guint keyval,
-                                             guint keycode, GdkModifierType state, gpointer ud)
-{
-    (void)ctrl; (void)keycode; (void)state;
-    SilktexSearchbar *self = SILKTEX_SEARCHBAR(ud);
-    if (keyval == GDK_KEY_Escape) {
-        silktex_searchbar_close(self);
-        return GDK_EVENT_STOP;
-    }
-    return GDK_EVENT_PROPAGATE;
-}
-
-static gboolean on_replace_entry_key_capture(GtkEventControllerKey *ctrl, guint keyval,
-                                               guint keycode, GdkModifierType state, gpointer ud)
-{
-    (void)ctrl;
-    (void)keycode;
-    (void)state;
-    SilktexSearchbar *self = SILKTEX_SEARCHBAR(ud);
-    if (keyval == GDK_KEY_Escape) {
-        silktex_searchbar_close(self);
-        return GDK_EVENT_STOP;
-    }
-    return GDK_EVENT_PROPAGATE;
+    find_next(SILKTEX_SEARCHBAR(ud), FALSE);
 }
 
 static void on_btn_prev(GtkButton *b, gpointer ud)
 {
-    SilktexSearchbar *self = SILKTEX_SEARCHBAR(ud);
-    if (!self->editor) return;
-    silktex_editor_search_next(self->editor, TRUE);
+    find_next(SILKTEX_SEARCHBAR(ud), TRUE);
 }
 
 static void on_btn_next(GtkButton *b, gpointer ud)
 {
-    SilktexSearchbar *self = SILKTEX_SEARCHBAR(ud);
-    if (!self->editor) return;
-    silktex_editor_search_next(self->editor, FALSE);
+    find_next(SILKTEX_SEARCHBAR(ud), FALSE);
 }
 
 static void on_btn_replace(GtkButton *b, gpointer ud)
@@ -176,11 +170,6 @@ static void silktex_searchbar_init(SilktexSearchbar *self)
     g_signal_connect(self->search_entry, "changed", G_CALLBACK(on_search_changed), self);
     g_signal_connect(self->search_entry, "activate", G_CALLBACK(on_search_activate), self);
 
-    GtkEventControllerKey *entry_key_ctrl = GTK_EVENT_CONTROLLER_KEY(gtk_event_controller_key_new());
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(entry_key_ctrl), GTK_PHASE_CAPTURE);
-    gtk_widget_add_controller(self->search_entry, GTK_EVENT_CONTROLLER(entry_key_ctrl));
-    g_signal_connect(entry_key_ctrl, "key-pressed", G_CALLBACK(on_search_entry_key_capture), self);
-
     self->btn_prev = gtk_button_new_from_icon_name("go-up-symbolic");
     gtk_widget_set_tooltip_text(self->btn_prev, _("Previous match"));
     g_signal_connect(self->btn_prev, "clicked", G_CALLBACK(on_btn_prev), self);
@@ -215,11 +204,6 @@ static void silktex_searchbar_init(SilktexSearchbar *self)
     gtk_box_append(GTK_BOX(self->replace_row), self->btn_replace);
     gtk_box_append(GTK_BOX(self->replace_row), self->btn_replace_all);
 
-    GtkEventControllerKey *repl_key_ctrl = GTK_EVENT_CONTROLLER_KEY(gtk_event_controller_key_new());
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(repl_key_ctrl), GTK_PHASE_CAPTURE);
-    gtk_widget_add_controller(self->replace_entry, GTK_EVENT_CONTROLLER(repl_key_ctrl));
-    g_signal_connect(repl_key_ctrl, "key-pressed", G_CALLBACK(on_replace_entry_key_capture), self);
-
     GtkWidget *opts_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 
     self->chk_case = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(_("Match Case")));
@@ -238,7 +222,9 @@ static void silktex_searchbar_init(SilktexSearchbar *self)
     gtk_box_append(GTK_BOX(vbox), self->replace_row);
     gtk_box_append(GTK_BOX(vbox), opts_row);
 
+    /* Capture: the entries would swallow Escape. */
     GtkEventControllerKey *key_ctrl = GTK_EVENT_CONTROLLER_KEY(gtk_event_controller_key_new());
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(key_ctrl), GTK_PHASE_CAPTURE);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(key_ctrl));
     g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_key_pressed), self);
 }
@@ -274,5 +260,8 @@ void silktex_searchbar_close(SilktexSearchbar *self)
 void silktex_searchbar_set_editor(SilktexSearchbar *self, SilktexEditor *editor)
 {
     g_return_if_fail(SILKTEX_IS_SEARCHBAR(self));
-    g_set_object(&self->editor, editor);
+    if (g_set_object(&self->editor, editor)) {
+        self->editor_changed = TRUE;
+        if (self->revealer) show_found(self, TRUE); /* else disposed along with the window */
+    }
 }

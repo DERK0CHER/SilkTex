@@ -2,15 +2,17 @@ use anyhow::Result;
 use data_encoding::BASE32_NOPAD;
 use iroh::{
     address_lookup::memory::MemoryLookup,
-    endpoint::{presets, Connection},
+    endpoint::{presets, Connection, ConnectionError},
     Endpoint, EndpointAddr, EndpointId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 /// Application-layer protocol identifier (negotiated via TLS ALPN).
 /// Bumped to /1 when the HELLO payload became the join secret: a /0 build and a
@@ -26,6 +28,48 @@ const MAX_TICKET_BYTES: usize = 8 * 1024;
 const MAX_WIRE_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_PEERS: usize = 8;
 const SECRET_LEN: usize = 32;
+/// How long a new connection may take to present the join secret.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes queued for one peer before it is disconnected as too slow.
+const MAX_PEER_BACKLOG: usize = 64 * 1024 * 1024;
+
+// QUIC close codes telling a joiner why the host hung up.
+const CLOSE_WRONG_CODE: u32 = 1;
+const CLOSE_FULL:       u32 = 2;
+const CLOSE_TOO_SLOW:   u32 = 3;
+
+/// Why joining failed. `code()` is what the editor turns into a message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JoinError {
+    InvalidCode,
+    Unreachable,
+    WrongCode,
+    Full,
+}
+
+impl JoinError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InvalidCode => "invalid_code",
+            Self::Unreachable => "unreachable",
+            Self::WrongCode   => "wrong_code",
+            Self::Full        => "full",
+        }
+    }
+}
+
+impl std::fmt::Display for JoinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCode => "not a valid session code",
+            Self::Unreachable => "the host could not be reached",
+            Self::WrongCode   => "the host does not accept this session code",
+            Self::Full        => "the session is full",
+        })
+    }
+}
+
+impl std::error::Error for JoinError {}
 
 /* ------------------------------------------------------------------ */
 /* Session ticket                                                       */
@@ -109,10 +153,16 @@ async fn write_msg(w: &mut (impl AsyncWriteExt + Unpin), tag: u8, payload: &[u8]
     Ok(())
 }
 
+/// Not cancel safe: dropping the future halfway loses the bytes already read.
+/// Never use it directly as a `select!` branch inside a loop.
 async fn read_msg(r: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Vec<u8>)> {
+    read_msg_max(r, MAX_WIRE_PAYLOAD).await
+}
+
+async fn read_msg_max(r: &mut (impl AsyncReadExt + Unpin), max: usize) -> Result<(u8, Vec<u8>)> {
     let tag = r.read_u8().await?;
     let len = r.read_u32().await? as usize;
-    if len > MAX_WIRE_PAYLOAD {
+    if len > max {
         anyhow::bail!("message too large: {len} bytes");
     }
     let mut buf = vec![0u8; len];
@@ -124,8 +174,23 @@ async fn read_msg(r: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, Vec<u8>)> 
 /* Public handle                                                        */
 /* ------------------------------------------------------------------ */
 
+/// What the network reports to the main loop.
+#[derive(Debug)]
+pub enum NetEvent {
+    /// Loro update from a peer.
+    Op(Vec<u8>),
+    /// A peer joined and needs a snapshot of the document.
+    SnapshotRequest,
+    PeerCount(usize),
+    /// JSON metadata with the sender's `peer_id` filled in.
+    Meta(Vec<u8>),
+    /// The connection to the host is gone (joiner only).
+    HostLeft,
+}
+
 pub struct Network {
     cmd_tx: mpsc::Sender<NetCmd>,
+    task: JoinHandle<()>,
     /// Our own endpoint ID as a display string; embed in outgoing meta messages.
     pub local_peer_id: String,
 }
@@ -137,18 +202,45 @@ enum NetCmd {
     Shutdown,
 }
 
-/// Per-peer outgoing channel map (EndpointId → sender).
-type PeerMap = Arc<Mutex<HashMap<EndpointId, mpsc::Sender<Vec<u8>>>>>;
+/// Outgoing queue of one connected peer.
+struct Peer {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes in `tx` that are not written to the stream yet.
+    backlog: Arc<AtomicUsize>,
+    conn: Connection,
+}
 
-fn lock_peers(peers: &PeerMap) -> MutexGuard<'_, HashMap<EndpointId, mpsc::Sender<Vec<u8>>>> {
+type PeerMap = Arc<Mutex<HashMap<EndpointId, Peer>>>;
+
+fn lock_peers(peers: &PeerMap) -> MutexGuard<'_, HashMap<EndpointId, Peer>> {
     peers.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Queue a message for every peer except `skip`. Losing a single op would make
+/// a peer's document drift apart for good, so a peer that cannot keep up is
+/// disconnected instead; it can join again with the same code.
+fn send_to_peers(peers: &PeerMap, skip: Option<EndpointId>, tag: u8, data: &[u8]) {
+    lock_peers(peers).retain(|id, peer| {
+        if Some(*id) == skip {
+            return true;
+        }
+        if peer.backlog.load(Ordering::Relaxed) + data.len() > MAX_PEER_BACKLOG {
+            tracing::warn!("peer {id} is too slow; disconnecting it");
+            peer.conn.close(CLOSE_TOO_SLOW.into(), b"too slow");
+            return false;
+        }
+        let mut envelope = Vec::with_capacity(1 + data.len());
+        envelope.push(tag);
+        envelope.extend_from_slice(data);
+        peer.backlog.fetch_add(envelope.len(), Ordering::Relaxed);
+        peer.tx.send(envelope).is_ok()
+    });
 }
 
 impl Network {
     /// Start hosting.  Returns `(Network, session_code)`.
     pub async fn start(
-        update_tx: mpsc::Sender<(String, Vec<u8>)>,
-        doc_id: String,
+        events: mpsc::Sender<NetEvent>,
     ) -> Result<(Self, String)> {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
 
@@ -164,39 +256,45 @@ impl Network {
         tracing::info!("session host: id={}", endpoint.id());
 
         let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
-        tokio::spawn(host_run(endpoint, peers, secret, update_tx, doc_id, cmd_rx));
+        let task = tokio::spawn(host_run(endpoint, peers, secret, events, cmd_rx));
 
-        Ok((Self { cmd_tx, local_peer_id }, session_code))
+        Ok((Self { cmd_tx, task, local_peer_id }, session_code))
     }
 
     /// Join an existing session.  Returns `(Network, initial_snapshot)`.
     pub async fn join(
         session_code: String,
-        update_tx: mpsc::Sender<(String, Vec<u8>)>,
-        doc_id: String,
-    ) -> Result<(Self, Option<Vec<u8>>)> {
-        let ticket = Ticket::decode(&session_code)?;
+        events: mpsc::Sender<NetEvent>,
+    ) -> Result<(Self, Vec<u8>)> {
+        let ticket = Ticket::decode(&session_code).map_err(|e| {
+            tracing::warn!("session code: {e}");
+            JoinError::InvalidCode
+        })?;
 
         let memory_lookup = MemoryLookup::new();
         memory_lookup.add_endpoint_info(ticket.addr.clone());
         let endpoint = build_endpoint(memory_lookup, false).await?;
-
-        let local_peer_id = format!("{}", endpoint.id());
         tracing::info!("session join: id={}", endpoint.id());
 
+        Self::join_with(endpoint, ticket, events).await
+    }
+
+    async fn join_with(
+        endpoint: Endpoint,
+        ticket: Ticket,
+        events: mpsc::Sender<NetEvent>,
+    ) -> Result<(Self, Vec<u8>)> {
+        let local_peer_id = format!("{}", endpoint.id());
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (snap_tx, mut snap_rx) = mpsc::channel::<Vec<u8>>(1);
+        let (snap_tx, snap_rx) = oneshot::channel();
+        let task = tokio::spawn(joiner_run(endpoint, ticket, events, cmd_rx, snap_tx));
+        let net = Self { cmd_tx, task, local_peer_id };
 
-        tokio::spawn(joiner_run(
-            endpoint, ticket.addr, ticket.secret, update_tx, doc_id, cmd_rx, snap_tx,
-        ));
-
-        let snapshot = tokio::time::timeout(Duration::from_secs(20), snap_rx.recv())
-            .await
-            .ok()
-            .flatten();
-
-        Ok((Self { cmd_tx, local_peer_id }, snapshot))
+        /* On every error path `net` is dropped, which stops the task. */
+        match tokio::time::timeout(Duration::from_secs(20), snap_rx).await {
+            Ok(Ok(snapshot)) => Ok((net, snapshot?)),
+            _ => Err(JoinError::Unreachable.into()),
+        }
     }
 
     pub async fn broadcast_op(&self, data: Vec<u8>) {
@@ -211,8 +309,11 @@ impl Network {
         let _ = self.cmd_tx.send(NetCmd::Meta(data)).await;
     }
 
-    pub async fn shutdown(&self) {
+    /// Leave and wait (bounded) until the peers have been told, so they see
+    /// the end of the session at once instead of after a connection timeout.
+    pub async fn shutdown(mut self) {
         let _ = self.cmd_tx.send(NetCmd::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
     }
 }
 
@@ -232,7 +333,11 @@ async fn build_endpoint(memory_lookup: MemoryLookup, accepting: bool) -> Result<
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
     let endpoint = builder.bind().await?;
-    endpoint.online().await;
+    /* Without internet access this never completes. Go on after a while:
+     * peers on the same network are reachable without a relay. */
+    if tokio::time::timeout(Duration::from_secs(8), endpoint.online()).await.is_err() {
+        tracing::warn!("no relay reachable; only direct connections will work");
+    }
     tracing::info!("endpoint online: relays={:?}", endpoint.addr().relay_urls().collect::<Vec<_>>());
     Ok(endpoint)
 }
@@ -259,8 +364,7 @@ async fn host_run(
     endpoint: Endpoint,
     peers: PeerMap,
     secret: [u8; SECRET_LEN],
-    update_tx: mpsc::Sender<(String, Vec<u8>)>,
-    doc_id: String,
+    events: mpsc::Sender<NetEvent>,
     mut cmd_rx: mpsc::Receiver<NetCmd>,
 ) {
     loop {
@@ -268,20 +372,11 @@ async fn host_run(
             // Outgoing: broadcast op/snapshot/meta from local user to all peers.
             cmd_opt = cmd_rx.recv() => {
                 let Some(cmd) = cmd_opt else { break };
-                let (tag, data) = match cmd {
-                    NetCmd::Op(d)       => (TAG_OP,   d),
-                    NetCmd::Snapshot(d) => (TAG_SNAP, d),
-                    NetCmd::Meta(d)     => (TAG_META, d),
+                match cmd {
+                    NetCmd::Op(d)       => send_to_peers(&peers, None, TAG_OP,   &d),
+                    NetCmd::Snapshot(d) => send_to_peers(&peers, None, TAG_SNAP, &d),
+                    NetCmd::Meta(d)     => send_to_peers(&peers, None, TAG_META, &d),
                     NetCmd::Shutdown    => break,
-                };
-                let map = lock_peers(&peers);
-                for (id, tx) in map.iter() {
-                    let mut envelope = Vec::with_capacity(1 + data.len());
-                    envelope.push(tag);
-                    envelope.extend_from_slice(&data);
-                    if tx.try_send(envelope).is_err() {
-                        tracing::warn!("outgoing queue full for peer {id}; dropping message");
-                    }
                 }
             }
 
@@ -295,9 +390,8 @@ async fn host_run(
 
                 // Finish the handshake in its own task so a slow or hostile
                 // handshake cannot stall broadcasting to the other peers.
-                let update_tx2 = update_tx.clone();
-                let doc_id2    = doc_id.clone();
-                let peers2     = peers.clone();
+                let events2 = events.clone();
+                let peers2  = peers.clone();
                 tokio::spawn(async move {
                     let conn: Connection = match accepting.await {
                         Ok(c)  => c,
@@ -310,9 +404,9 @@ async fn host_run(
                     // map entry, no snapshot request, no document data.  Bounded
                     // in time so a silent connection cannot pin this task forever;
                     // on every failure path `conn` is dropped, which closes it.
-                    let hello = tokio::time::timeout(Duration::from_secs(10), async {
+                    let hello = tokio::time::timeout(HELLO_TIMEOUT, async {
                         let (send, mut recv) = conn.accept_bi().await?;
-                        let (tag, payload) = read_msg(&mut recv).await?;
+                        let (tag, payload) = read_msg_max(&mut recv, SECRET_LEN).await?;
                         anyhow::Ok((send, recv, tag, payload))
                     })
                     .await;
@@ -328,30 +422,41 @@ async fn host_run(
                     // Constant-time; a wrong-length payload simply fails to match.
                     if !ct_eq(&payload, &secret) {
                         tracing::warn!("rejecting peer {peer_id}: invalid join secret");
+                        conn.close(CLOSE_WRONG_CODE.into(), b"wrong session code");
                         return;
                     }
 
-                    let (peer_tx, peer_rx) = mpsc::channel::<Vec<u8>>(64);
+                    let (tx, peer_rx) = mpsc::unbounded_channel();
+                    let backlog = Arc::new(AtomicUsize::new(0));
                     {
                         let mut map = lock_peers(&peers2);
-                        if map.len() >= MAX_PEERS {
-                            tracing::warn!("rejecting peer {peer_id}: peer limit reached");
+                        // A second connection with the same identity would share
+                        // the map entry and tear it down for both.
+                        if map.len() >= MAX_PEERS || map.contains_key(&peer_id) {
+                            tracing::warn!("rejecting peer {peer_id}: session full or already joined");
+                            conn.close(CLOSE_FULL.into(), b"session full");
                             return;
                         }
-                        map.insert(peer_id, peer_tx);
+                        map.insert(peer_id, Peer { tx, backlog: backlog.clone(), conn });
                     }
                     tracing::info!("joiner connected: {peer_id}");
 
                     // Only now ask the app for a snapshot for the new joiner.
-                    let _ = update_tx2.send(("__snap_req__".into(), vec![])).await;
-                    emit_peer_count(&update_tx2, &peers2).await;
+                    let _ = events2.send(NetEvent::SnapshotRequest).await;
+                    emit_peer_count(&events2, &peers2).await;
+                    // Lets the others introduce themselves to the newcomer.
+                    let joined = peer_meta("joined", &peer_id);
+                    send_to_peers(&peers2, Some(peer_id), TAG_META, &joined);
 
-                    if let Err(e) = host_handle_peer(send, recv, peer_rx, update_tx2.clone(), doc_id2, peers2.clone(), peer_id).await {
+                    if let Err(e) = host_handle_peer(send, recv, peer_rx, &backlog, &events2, &peers2, peer_id).await {
                         tracing::debug!("peer {peer_id} disconnected: {e}");
                     }
                     lock_peers(&peers2).remove(&peer_id);
                     tracing::info!("joiner disconnected: {peer_id}");
-                    emit_peer_count(&update_tx2, &peers2).await;
+                    let left = peer_meta("left", &peer_id);
+                    send_to_peers(&peers2, None, TAG_META, &left);
+                    let _ = events2.send(NetEvent::Meta(left)).await;
+                    emit_peer_count(&events2, &peers2).await;
                 });
             }
         }
@@ -361,72 +466,63 @@ async fn host_run(
     tracing::info!("host stopped");
 }
 
+fn peer_meta(kind: &str, peer_id: &EndpointId) -> Vec<u8> {
+    serde_json::json!({ "type": kind, "peer_id": peer_id.to_string() }).to_string().into_bytes()
+}
+
 /// Called when peer count changes; sends the count to the app layer.
-async fn emit_peer_count(tx: &mpsc::Sender<(String, Vec<u8>)>, peers: &PeerMap) {
-    let count = lock_peers(peers).len() as u64;
-    let _ = tx.send(("__peer_count__".into(), count.to_be_bytes().to_vec())).await;
+async fn emit_peer_count(events: &mpsc::Sender<NetEvent>, peers: &PeerMap) {
+    let count = lock_peers(peers).len();
+    let _ = events.send(NetEvent::PeerCount(count)).await;
 }
 
 /// Runs only after the HELLO carried a valid join secret; `send`/`recv` are the
-/// already-accepted streams of that authenticated connection.
+/// already-accepted streams of that authenticated connection. Returns when
+/// either direction ends.
 async fn host_handle_peer(
     mut send: impl AsyncWriteExt + Unpin + Send,
     mut recv: impl AsyncReadExt + Unpin + Send,
-    mut peer_rx: mpsc::Receiver<Vec<u8>>,
-    update_tx: mpsc::Sender<(String, Vec<u8>)>,
-    doc_id: String,
-    peers: PeerMap,
+    mut peer_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    backlog: &AtomicUsize,
+    events: &mpsc::Sender<NetEvent>,
+    peers: &PeerMap,
     my_peer_id: EndpointId,
 ) -> Result<()> {
     let peer_id_str = format!("{my_peer_id}");
 
-    loop {
-        tokio::select! {
-            // Forward snapshot / ops / meta destined for this peer.
-            Some(envelope) = peer_rx.recv() => {
-                let tag = envelope[0];
-                write_msg(&mut send, tag, &envelope[1..]).await?;
-            }
+    // Forward snapshot / ops / meta destined for this peer.
+    let writer = async {
+        while let Some(envelope) = peer_rx.recv().await {
+            write_msg(&mut send, envelope[0], &envelope[1..]).await?;
+            backlog.fetch_sub(envelope.len(), Ordering::Relaxed);
+        }
+        anyhow::Ok(())
+    };
 
-            // Receive messages from this peer: forward to app and relay to others.
-            result = read_msg(&mut recv) => {
-                let (tag, payload) = result?;
-                match tag {
-                    TAG_OP => {
-                        let _ = update_tx.send((doc_id.clone(), payload.clone())).await;
-                        // Relay to all other peers (star topology).
-                        let map = lock_peers(&peers);
-                        for (id, tx) in map.iter() {
-                            if *id != my_peer_id {
-                                let mut env = Vec::with_capacity(1 + payload.len());
-                                env.push(TAG_OP);
-                                env.extend_from_slice(&payload);
-                                if tx.try_send(env).is_err() {
-                                    tracing::warn!("relay queue full for peer {id}; dropping op");
-                                }
-                            }
-                        }
-                    }
-                    TAG_META => {
-                        // Inject the source peer's ID into the JSON before forwarding.
-                        let relayed = inject_peer_id(&payload, &peer_id_str);
-                        let _ = update_tx.send(("__meta__".into(), relayed.clone())).await;
-                        let map = lock_peers(&peers);
-                        for (id, tx) in map.iter() {
-                            if *id != my_peer_id {
-                                let mut env = Vec::with_capacity(1 + relayed.len());
-                                env.push(TAG_META);
-                                env.extend_from_slice(&relayed);
-                                if tx.try_send(env).is_err() {
-                                    tracing::warn!("relay queue full for peer {id}; dropping meta");
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+    // Receive messages from this peer: forward to app and relay to others
+    // (star topology).
+    let reader = async {
+        loop {
+            let (tag, payload) = read_msg(&mut recv).await?;
+            match tag {
+                TAG_OP => {
+                    let _ = events.send(NetEvent::Op(payload.clone())).await;
+                    send_to_peers(peers, Some(my_peer_id), TAG_OP, &payload);
                 }
+                TAG_META => {
+                    // Inject the source peer's ID into the JSON before forwarding.
+                    let relayed = inject_peer_id(&payload, &peer_id_str);
+                    let _ = events.send(NetEvent::Meta(relayed.clone())).await;
+                    send_to_peers(peers, Some(my_peer_id), TAG_META, &relayed);
+                }
+                _ => {}
             }
         }
+    };
+
+    tokio::select! {
+        r = writer => r,
+        r = reader => r,
     }
 }
 
@@ -436,102 +532,143 @@ async fn host_handle_peer(
 
 async fn joiner_run(
     endpoint: Endpoint,
-    host_addr: EndpointAddr,
-    secret: [u8; SECRET_LEN],
-    update_tx: mpsc::Sender<(String, Vec<u8>)>,
-    doc_id: String,
+    ticket: Ticket,
+    events: mpsc::Sender<NetEvent>,
     mut cmd_rx: mpsc::Receiver<NetCmd>,
-    snap_tx: mpsc::Sender<Vec<u8>>,
+    snap_tx: oneshot::Sender<Result<Vec<u8>, JoinError>>,
 ) {
-    let conn = match connect_with_retry(&endpoint, &host_addr).await {
+    let conn = tokio::select! {
+        r = connect_with_retry(&endpoint, &ticket.addr) => r,
+        // Nothing but Shutdown can arrive before join() has returned.
+        _ = cmd_rx.recv() => { endpoint.close().await; return; }
+    };
+    let conn = match conn {
         Ok(c)  => c,
         Err(e) => {
             tracing::error!("could not connect to host: {e}");
+            let _ = snap_tx.send(Err(JoinError::Unreachable));
             endpoint.close().await;
             return;
         }
     };
-
     tracing::info!("connected to host");
 
-    // Notify the app that we have 1 peer.
-    let _ = update_tx.send(("__peer_count__".into(), 1u64.to_be_bytes().to_vec())).await;
-
-    // Joiner opens the bi-directional stream and writes TAG_HELLO first.
-    // iroh requires the opener to write before the acceptor can see the stream.
-    // The HELLO payload is the join secret from the session code; the host sends
-    // nothing until it matches.
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(s)  => s,
-        Err(e) => {
-            tracing::error!("open_bi failed: {e}");
-            endpoint.close().await;
-            return;
-        }
-    };
-    if let Err(e) = write_msg(&mut send, TAG_HELLO, &secret).await {
-        tracing::error!("hello failed: {e}");
-        endpoint.close().await;
-        return;
-    }
-
     let mut snap_tx = Some(snap_tx);
-
-    loop {
-        tokio::select! {
-            // Forward outgoing ops / snapshots / meta to the host.
-            cmd_opt = cmd_rx.recv() => {
-                let Some(cmd) = cmd_opt else { break };
-                let (tag, data) = match cmd {
-                    NetCmd::Op(d)       => (TAG_OP,   d),
-                    NetCmd::Snapshot(d) => (TAG_SNAP, d),
-                    NetCmd::Meta(d)     => (TAG_META, d),
-                    NetCmd::Shutdown    => break,
+    if let Err(e) = joiner_talk(&conn, &ticket.secret, &events, &mut cmd_rx, &mut snap_tx).await {
+        tracing::debug!("connection to host ended: {e}");
+        match snap_tx {
+            None => { let _ = events.send(NetEvent::HostLeft).await; }
+            Some(tx) => {
+                let code = match conn.close_reason() {
+                    Some(ConnectionError::ApplicationClosed(c)) => c.error_code.into_inner(),
+                    _ => 0,
                 };
-                if let Err(e) = write_msg(&mut send, tag, &data).await {
-                    tracing::debug!("send error: {e}");
-                    break;
-                }
-            }
-
-            // Receive snapshot / ops / meta from the host.
-            result = read_msg(&mut recv) => {
-                let (tag, payload) = match result {
-                    Ok(r)  => r,
-                    Err(e) => { tracing::debug!("recv error: {e}"); break; }
-                };
-                match tag {
-                    TAG_SNAP => {
-                        if let Some(tx) = snap_tx.take() {
-                            let _ = tx.send(payload).await;
-                        }
-                    }
-                    TAG_OP => {
-                        let _ = update_tx.send((doc_id.clone(), payload)).await;
-                    }
-                    TAG_META => {
-                        // Peer_id is already injected by the host relay.
-                        let _ = update_tx.send(("__meta__".into(), payload)).await;
-                    }
-                    _ => {}
-                }
+                let _ = tx.send(Err(match u32::try_from(code) {
+                    Ok(CLOSE_WRONG_CODE) => JoinError::WrongCode,
+                    Ok(CLOSE_FULL)       => JoinError::Full,
+                    _                    => JoinError::Unreachable,
+                }));
             }
         }
     }
 
-    let _ = update_tx.send(("__peer_count__".into(), 0u64.to_be_bytes().to_vec())).await;
     endpoint.close().await;
     tracing::info!("joiner stopped");
 }
 
+/// Exchange messages with the host until we leave (Ok) or the connection
+/// breaks (Err). `snap_tx` is taken once the snapshot has arrived.
+async fn joiner_talk(
+    conn: &Connection,
+    secret: &[u8],
+    events: &mpsc::Sender<NetEvent>,
+    cmd_rx: &mut mpsc::Receiver<NetCmd>,
+    snap_tx: &mut Option<oneshot::Sender<Result<Vec<u8>, JoinError>>>,
+) -> Result<()> {
+    // Joiner opens the bi-directional stream and writes TAG_HELLO first.
+    // iroh requires the opener to write before the acceptor can see the stream.
+    // The HELLO payload is the join secret from the session code; the host sends
+    // nothing until it matches.
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_msg(&mut send, TAG_HELLO, secret).await?;
+
+    // Forward outgoing ops / snapshots / meta to the host.
+    let writer = async {
+        loop {
+            match cmd_rx.recv().await {
+                Some(NetCmd::Op(d))       => write_msg(&mut send, TAG_OP,   &d).await?,
+                Some(NetCmd::Snapshot(d)) => write_msg(&mut send, TAG_SNAP, &d).await?,
+                Some(NetCmd::Meta(d))     => write_msg(&mut send, TAG_META, &d).await?,
+                Some(NetCmd::Shutdown) | None => return anyhow::Ok(()),
+            }
+        }
+    };
+
+    // Receive snapshot / ops / meta from the host.
+    let reader = async {
+        // Messages can overtake the snapshot. Nobody drains `events` before
+        // join() has returned, so keep them here until then.
+        let mut early = vec![NetEvent::PeerCount(1)];
+        loop {
+            let (tag, payload) = read_msg(&mut recv).await?;
+            let event = match tag {
+                TAG_SNAP => {
+                    if let Some(tx) = snap_tx.take() {
+                        let _ = tx.send(Ok(payload));
+                        for event in early.drain(..) {
+                            let _ = events.send(event).await;
+                        }
+                    }
+                    continue;
+                }
+                TAG_OP => NetEvent::Op(payload),
+                // Peer_id is already injected by the host relay.
+                TAG_META => NetEvent::Meta(payload),
+                _ => continue,
+            };
+            if snap_tx.is_some() {
+                early.push(event);
+            } else {
+                let _ = events.send(event).await;
+            }
+        }
+    };
+
+    tokio::select! {
+        r = writer => r?,
+        r = reader => return r,
+    }
+
+    // We are leaving: let the last edits reach the host before hanging up.
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+    Ok(())
+}
+
+async fn connect_with_retry(endpoint: &Endpoint, host_addr: &EndpointAddr) -> Result<Connection> {
+    let mut last_err = anyhow::anyhow!("no attempts");
+    for attempt in 0..5 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            tracing::info!("connect retry {attempt}/4…");
+        }
+        match endpoint.connect(host_addr.clone(), ALPN).await {
+            Ok(conn) => {
+                tracing::info!("iroh connect succeeded on attempt {attempt}");
+                return Ok(conn);
+            }
+            Err(e) => {
+                tracing::warn!("connect attempt {attempt}: {e}");
+                last_err = e.into();
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        ct_eq, inject_peer_id, read_msg, write_msg, Ticket, MAX_TICKET_BYTES, MAX_WIRE_PAYLOAD,
-        SECRET_LEN, TAG_OP,
-    };
-    use serde::{Deserialize, Serialize};
-    use tokio::io::AsyncWriteExt;
+    use super::*;
 
     // ---- Ticket::decode security ----------------------------------------
 
@@ -709,25 +846,192 @@ mod tests {
         let err = write_msg(&mut w, TAG_OP, &large).await.unwrap_err();
         assert!(err.to_string().contains("too large"), "got: {err}");
     }
-}
 
-async fn connect_with_retry(endpoint: &Endpoint, host_addr: &EndpointAddr) -> Result<Connection> {
-    let mut last_err = anyhow::anyhow!("no attempts");
-    for attempt in 0..5 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            tracing::info!("connect retry {attempt}/4…");
+    // ---- Host and joiner over real loopback connections -----------------
+
+    /// Endpoint on 127.0.0.1 without relays or discovery, so nothing leaves the machine.
+    async fn local_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// Start a host whose app side answers snapshot requests with `b"SNAP"`.
+    async fn local_host() -> (Arc<Network>, EndpointAddr, mpsc::Receiver<NetEvent>) {
+        let endpoint = local_endpoint().await;
+        let addr = EndpointAddr::new(endpoint.id()).with_ip_addr(endpoint.bound_sockets()[0]);
+        let (events, mut raw_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let local_peer_id = endpoint.id().to_string();
+        let task = tokio::spawn(host_run(endpoint, PeerMap::default(), [7; SECRET_LEN], events, cmd_rx));
+        let net = Arc::new(Network { cmd_tx, task, local_peer_id });
+
+        let (app_tx, app_rx) = mpsc::channel(4096);
+        let net2 = net.clone();
+        tokio::spawn(async move {
+            while let Some(event) = raw_rx.recv().await {
+                match event {
+                    NetEvent::SnapshotRequest => net2.broadcast_snapshot(b"SNAP".to_vec()).await,
+                    event => { let _ = app_tx.send(event).await; }
+                }
+            }
+        });
+        (net, addr, app_rx)
+    }
+
+    async fn local_join(
+        addr: &EndpointAddr,
+        secret: u8,
+    ) -> Result<(Network, Vec<u8>, mpsc::Receiver<NetEvent>)> {
+        let ticket = Ticket { addr: addr.clone(), secret: [secret; SECRET_LEN] };
+        let (tx, rx) = mpsc::channel(64);
+        let (net, snap) = Network::join_with(local_endpoint().await, ticket, tx).await?;
+        Ok((net, snap, rx))
+    }
+
+    /// Next event that satisfies `want`, skipping others; panics after ten seconds.
+    async fn wait_for(rx: &mut mpsc::Receiver<NetEvent>, want: impl Fn(&NetEvent) -> bool) -> NetEvent {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = rx.recv().await.expect("network stopped");
+                if want(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("event did not arrive")
+    }
+
+    fn is_meta(event: &NetEvent, kind: &str) -> bool {
+        matches!(event, NetEvent::Meta(m)
+            if serde_json::from_slice::<serde_json::Value>(m).unwrap()["type"] == kind)
+    }
+
+    #[tokio::test]
+    async fn host_and_joiners_exchange_ops() {
+        let (host, addr, mut host_rx) = local_host().await;
+        let (a, snap, mut a_rx) = local_join(&addr, 7).await.unwrap();
+        assert_eq!(snap, b"SNAP");
+        let (b, _, mut b_rx) = local_join(&addr, 7).await.unwrap();
+        wait_for(&mut a_rx, |e| is_meta(e, "joined")).await;
+
+        a.broadcast_op(b"from a".to_vec()).await;
+        wait_for(&mut host_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from a")).await;
+        wait_for(&mut b_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from a")).await;
+        host.broadcast_op(b"from host".to_vec()).await;
+        wait_for(&mut a_rx, |e| matches!(e, NetEvent::Op(d) if d == b"from host")).await;
+
+        // B leaves right after typing: the edit still arrives, and everyone hears about it.
+        b.broadcast_op(b"last words".to_vec()).await;
+        b.shutdown().await;
+        wait_for(&mut host_rx, |e| matches!(e, NetEvent::Op(d) if d == b"last words")).await;
+        wait_for(&mut a_rx, |e| is_meta(e, "left")).await;
+        wait_for(&mut host_rx, |e| is_meta(e, "left")).await;
+        wait_for(&mut host_rx, |e| matches!(e, NetEvent::PeerCount(1))).await;
+
+        // The host leaves: A is told at once.
+        host.cmd_tx.send(NetCmd::Shutdown).await.unwrap();
+        wait_for(&mut a_rx, |e| matches!(e, NetEvent::HostLeft)).await;
+    }
+
+    /// Replace All sends one op per match: thousands at once, none may be dropped.
+    #[tokio::test]
+    async fn burst_of_ops_arrives_complete() {
+        let (host, addr, _host_rx) = local_host().await;
+        let (_a, _, mut a_rx) = local_join(&addr, 7).await.unwrap();
+        for i in 0..3000u32 {
+            host.broadcast_op(i.to_be_bytes().to_vec()).await;
         }
-        match endpoint.connect(host_addr.clone(), ALPN).await {
-            Ok(conn) => {
-                tracing::info!("iroh connect succeeded on attempt {attempt}");
-                return Ok(conn);
-            }
-            Err(e) => {
-                tracing::warn!("connect attempt {attempt}: {e}");
-                last_err = e.into();
-            }
+        for i in 0..3000u32 {
+            let event = wait_for(&mut a_rx, |e| matches!(e, NetEvent::Op(_))).await;
+            assert!(matches!(event, NetEvent::Op(d) if d == i.to_be_bytes()), "op {i} missing");
         }
     }
-    Err(last_err)
+
+    #[tokio::test]
+    async fn wrong_secret_is_rejected_with_a_reason() {
+        let (_host, addr, mut host_rx) = local_host().await;
+        let err = local_join(&addr, 8).await.err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&JoinError::WrongCode));
+        assert!(host_rx.try_recv().is_err(), "the app must not hear about it");
+    }
+
+    #[tokio::test]
+    async fn ninth_peer_is_told_the_session_is_full() {
+        let (_host, addr, _host_rx) = local_host().await;
+        let mut joined = Vec::new();
+        for _ in 0..MAX_PEERS {
+            joined.push(local_join(&addr, 7).await.unwrap());
+        }
+        let err = local_join(&addr, 7).await.err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&JoinError::Full));
+    }
+
+    /// Connections that never say hello must neither block others nor stay open.
+    #[tokio::test]
+    async fn silent_and_oversized_hello_do_not_disturb() {
+        let (_host, addr, _host_rx) = local_host().await;
+        let silent_ep = local_endpoint().await;
+        let silent = silent_ep.connect(addr.clone(), ALPN).await.unwrap();
+
+        let loud_ep = local_endpoint().await;
+        let loud = loud_ep.connect(addr.clone(), ALPN).await.unwrap();
+        let (mut send, _recv) = loud.open_bi().await.unwrap();
+        send.write_u8(TAG_HELLO).await.unwrap();
+        send.write_u32(MAX_WIRE_PAYLOAD as u32).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), loud.closed()).await.expect("oversized hello accepted");
+
+        local_join(&addr, 7).await.unwrap();
+        tokio::time::timeout(HELLO_TIMEOUT + Duration::from_secs(5), silent.closed())
+            .await
+            .expect("silent connection kept open");
+    }
+
+    /// A message that arrives in pieces while others go out must not be lost.
+    #[tokio::test]
+    async fn split_message_survives_concurrent_sending() {
+        let endpoint = local_endpoint().await;
+        let (peer_send, mut out) = tokio::io::duplex(1024);
+        let (mut input, peer_recv) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (events, mut events_rx) = mpsc::channel(8);
+        let id = endpoint.id();
+        tokio::spawn(async move {
+            let backlog = AtomicUsize::new(100);
+            host_handle_peer(peer_send, peer_recv, rx, &backlog, &events, &PeerMap::default(), id).await
+        });
+
+        input.write_all(&[TAG_OP, 0, 0]).await.unwrap(); // first half of the header
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(vec![TAG_OP, b'x']).unwrap();
+        assert_eq!(read_msg(&mut out).await.unwrap(), (TAG_OP, b"x".to_vec()));
+        input.write_all(&[0, 3, b'a', b'b', b'c']).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await.unwrap();
+        assert!(matches!(event, Some(NetEvent::Op(d)) if d == b"abc"));
+    }
+
+    /// A peer that stops reading is disconnected instead of silently losing ops.
+    #[tokio::test]
+    async fn slow_peer_is_disconnected() {
+        let (host, addr, _host_rx) = local_host().await;
+        let ep = local_endpoint().await;
+        let conn = ep.connect(addr, ALPN).await.unwrap();
+        let (mut send, _never_read) = conn.open_bi().await.unwrap();
+        write_msg(&mut send, TAG_HELLO, &[7; SECRET_LEN]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..(MAX_PEER_BACKLOG / MAX_WIRE_PAYLOAD + 2) {
+            host.broadcast_op(vec![0; MAX_WIRE_PAYLOAD]).await;
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await.unwrap();
+        assert!(matches!(reason, ConnectionError::ApplicationClosed(c)
+            if c.error_code == CLOSE_TOO_SLOW.into()));
+    }
 }

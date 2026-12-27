@@ -401,6 +401,8 @@ static void test_generate_image_half_scale(void)
  *  git.c
  * ═══════════════════════════════════════════════════════════════════════ */
 
+static void rmtree(const char *path);
+
 static void test_git_is_available(void)
 {
     /* git must be on PATH in any dev environment */
@@ -433,6 +435,111 @@ static void test_git_status_load_real_repo(void)
         /* tolerate if the test is run outside the repo */
         g_clear_error(&err);
     }
+}
+
+/* Every repository below lives in its own temp dir; setup_test_isolation() keeps Git away from
+ * the developer's global and system config. */
+static void run_git_in(const char *dir, ...) G_GNUC_NULL_TERMINATED;
+static void run_git_in(const char *dir, ...)
+{
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    g_ptr_array_add(argv, "git");
+    va_list ap;
+    va_start(ap, dir);
+    for (char *arg = va_arg(ap, char *); arg; arg = va_arg(ap, char *))
+        g_ptr_array_add(argv, arg);
+    va_end(ap);
+    g_ptr_array_add(argv, NULL);
+
+    int status = 0;
+    GError *err = NULL;
+    g_spawn_sync(dir, (char **)argv->pdata, NULL,
+                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, NULL, &status,
+                 &err);
+    g_assert_no_error(err);
+    g_spawn_check_wait_status(status, &err);
+    g_assert_no_error(err);
+}
+
+static char *make_git_repo(void)
+{
+    char *dir = g_dir_make_tmp("silktex-git-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    run_git_in(dir, "init", "-q", NULL);
+    run_git_in(dir, "config", "user.name", "test", NULL);
+    run_git_in(dir, "config", "user.email", "test@example.invalid", NULL);
+    return dir;
+}
+
+static void write_repo_file(const char *repo, const char *name)
+{
+    g_autofree char *path = g_build_filename(repo, name, NULL);
+    g_assert_true(g_file_set_contents(path, "x\n", -1, NULL));
+}
+
+/* Asserts that `name` is the only changed file and returns its index status. */
+static char only_file_index_status(const char *repo, const char *name)
+{
+    GError *err = NULL;
+    SilktexGitStatus *s = silktex_git_status_load(repo, &err);
+    g_assert_no_error(err);
+    g_assert_cmpuint(s->files->len, ==, 1);
+    SilktexGitFile *f = g_ptr_array_index(s->files, 0);
+    g_assert_cmpstr(f->path, ==, name);
+    char index_status = f->index_status;
+    silktex_git_status_free(s);
+    return index_status;
+}
+
+/* Umlauts and spaces survive the round trip, also in a repo without any commit. */
+static void test_git_stage_unusual_names(void)
+{
+    const char *names[] = {"über datei.tex", "a b.tex", "a\"b.tex", "R&D <x>.tex"};
+    for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
+        g_autofree char *repo = make_git_repo();
+        GError *err = NULL;
+        write_repo_file(repo, names[i]);
+        g_assert_cmpint(only_file_index_status(repo, names[i]), ==, '?');
+        silktex_git_stage_file(repo, names[i], &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(only_file_index_status(repo, names[i]), ==, 'A');
+        silktex_git_unstage_file(repo, names[i], &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(only_file_index_status(repo, names[i]), ==, '?');
+        rmtree(repo);
+    }
+}
+
+static void test_git_rename_and_commit(void)
+{
+    g_autofree char *repo = make_git_repo();
+    g_autofree char *output = NULL;
+    GError *err = NULL;
+    write_repo_file(repo, "alter name.tex");
+    silktex_git_stage_file(repo, "alter name.tex", &err);
+    g_assert_no_error(err);
+    silktex_git_commit(repo, "first", &output, &err);
+    g_assert_no_error(err);
+
+    run_git_in(repo, "mv", "alter name.tex", "neuer näme.tex", NULL);
+    g_assert_cmpint(only_file_index_status(repo, "neuer näme.tex"), ==, 'R');
+    rmtree(repo);
+}
+
+/* The user sees Git's own words and nothing about child processes. */
+static void test_git_error_messages(void)
+{
+    g_autofree char *repo = make_git_repo();
+    g_autoptr(GError) err = NULL;
+    g_assert_false(silktex_git_commit(repo, "empty", NULL, &err));
+    g_assert_nonnull(strstr(err->message, "nothing to commit"));
+    g_assert_null(strstr(err->message, "Child process"));
+    g_clear_error(&err);
+
+    g_assert_false(silktex_git_push(repo, NULL, &err));
+    g_assert_true(g_str_has_prefix(err->message, "fatal:"));
+    g_assert_null(strstr(err->message, "Child process"));
+    rmtree(repo);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -818,7 +925,8 @@ static void test_generate_image_huge_scale(void)
 static void test_generate_image_empty_strings(void)
 {
     g_autofree char *img = silktex_latex_generate_image("", "", "", 1.0);
-    g_assert_nonnull(strstr(img, "{}\n\\caption{}\n\\label{}"));
+    /* No \label{}: two figures with an empty label are "multiply defined". */
+    g_assert_nonnull(strstr(img, "{}\n\\caption{}\n\\end{figure}"));
 }
 
 /* ── snippets.c: hostile snippets.json ────────────────────────────────── */
@@ -938,6 +1046,55 @@ static void test_config_truncated_ini(void)
     gint w = config_get_integer("Interface", "mainwindow_w");
     g_assert_true(w == 640 || w == 1200);
     g_assert_cmpint(config_get_integer("Interface", "mainwindow_h"), >=, 0);
+}
+
+static void assert_conf_file(const char *basename, const char *expected)
+{
+    g_autofree char *path = silktex_conf_path(basename);
+    g_autofree char *data = NULL;
+    GError *err = NULL;
+    g_file_get_contents(path, &data, NULL, &err);
+    g_assert_no_error(err);
+    g_assert_cmpstr(data, ==, expected);
+}
+
+/* The preferences dialog overwrites a file it cannot parse, so loading keeps a copy. */
+static void test_snippets_backup_when_invalid(void)
+{
+    const char *broken = "{ \"mine\": { \"prefix\": \"m\", \"body\": \"typo\" ";
+    write_conf_file("snippets.json", broken, -1);
+    g_autoptr(SilktexSnippets) s = silktex_snippets_new();
+    assert_conf_file("snippets.json", broken);
+    assert_conf_file("snippets.json.bak", broken);
+}
+
+static void test_snippets_backup_on_reset(void)
+{
+    const char *mine = "{\"mine\": {\"prefix\": \"m\", \"body\": \"b\"}}";
+    write_conf_file("snippets.json", mine, -1);
+    g_autoptr(SilktexSnippets) s = silktex_snippets_new();
+    silktex_snippets_reset_to_default(s);
+    assert_conf_file("snippets.json.bak", mine);
+    silktex_snippets_reset_to_default(s);
+    assert_conf_file("snippets.json.bak", mine);
+}
+
+static void test_config_backup_when_invalid(void)
+{
+    const char *broken = "[Compile]\ntypesetter = lualatex\n<<<<<<< not an ini file\n";
+    write_conf_file("silktex.ini", broken, -1);
+    config_init();
+    assert_conf_file("silktex.ini.bak", broken);
+    g_assert_cmpstr(config_get_string("Compile", "typesetter"), ==, "pdflatex");
+}
+
+static void test_config_missing_keys_get_defaults(void)
+{
+    write_conf_file("silktex.ini", "[Editor]\nline_numbers = false\n", -1);
+    config_init();
+    g_assert_cmpint(config_get_integer("Editor", "tabwidth"), ==, 4);
+    g_assert_true(config_get_boolean("Compile", "auto_compile"));
+    g_assert_false(config_get_boolean("Editor", "line_numbers")); /* the user's value wins */
 }
 
 static void test_config_integer_extremes(void)
@@ -1408,6 +1565,8 @@ static void setup_test_isolation(void)
     g_assert_nonnull(test_xdg_dir);
     g_setenv("XDG_CONFIG_HOME", test_xdg_dir, TRUE);
     g_setenv("XDG_CACHE_HOME", test_xdg_dir, TRUE);
+    g_setenv("GIT_CONFIG_GLOBAL", "/dev/null", TRUE);
+    g_setenv("GIT_CONFIG_NOSYSTEM", "1", TRUE);
     g_setenv("SILKTEX_TEST_XDG_DIR", test_xdg_dir, TRUE);
     atexit(remove_test_xdg_dir);
 }
@@ -1476,6 +1635,9 @@ int main(int argc, char *argv[])
     g_test_add_func("/git/is_available",                     test_git_is_available);
     g_test_add_func("/git/status_load/non_repo",             test_git_status_load_non_repo);
     g_test_add_func("/git/status_load/real_repo",            test_git_status_load_real_repo);
+    g_test_add_func("/git/stage/unusual_names",              test_git_stage_unusual_names);
+    g_test_add_func("/git/rename_and_commit",                test_git_rename_and_commit);
+    g_test_add_func("/git/error_messages",                   test_git_error_messages);
 
     /* snippets.c */
     g_test_add_func("/snippets/new",                         test_snippets_new);
@@ -1529,6 +1691,10 @@ int main(int argc, char *argv[])
     g_test_add_func("/snippets/json/entry_not_object",       test_snippets_json_entry_not_object);
     g_test_add_func("/snippets/json/description_not_string", test_snippets_json_description_not_string);
     g_test_add_func("/snippets/json/body_array_non_string",  test_snippets_json_body_array_non_string);
+    g_test_add_func("/snippets/backup/invalid",              test_snippets_backup_when_invalid);
+    g_test_add_func("/snippets/backup/reset",                test_snippets_backup_on_reset);
+    g_test_add_func("/config/backup_when_invalid",           test_config_backup_when_invalid);
+    g_test_add_func("/config/missing_keys_get_defaults",     test_config_missing_keys_get_defaults);
     g_test_add_func("/config/garbage_ini",                   test_config_garbage_ini);
     g_test_add_func("/config/truncated_ini",                 test_config_truncated_ini);
     g_test_add_func("/config/integer_extremes",              test_config_integer_extremes);

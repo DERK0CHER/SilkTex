@@ -14,6 +14,8 @@ silktex_lib_sources = files(
     'window-primary-menu.c',
     'editor.c',
     'editor.h',
+    'editor-view.c',
+    'editor-view.h',
     'compiler.c',
     'compiler.h',
     'git.c',

@@ -133,6 +133,7 @@ static void populate(SilktexStructure *self, GPtrArray *entries)
         GtkWidget *lbl = gtk_label_new(e->title);
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
         gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_tooltip_text(lbl, e->title);
         gtk_widget_set_margin_top(lbl, 4);
         gtk_widget_set_margin_bottom(lbl, 4);
         gtk_widget_set_margin_start(lbl, 8 + e->level * 14);

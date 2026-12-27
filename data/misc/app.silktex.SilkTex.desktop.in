@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=SilkTex
 GenericName=LaTeX Editor
-Comment=A modern LaTeX editor built with GTK4 and libadwaita
+Comment=Write LaTeX documents with a live PDF preview
 Exec=silktex %F
 Icon=app.silktex.SilkTex
 Type=Application

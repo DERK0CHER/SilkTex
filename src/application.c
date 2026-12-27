@@ -22,7 +22,12 @@ G_DEFINE_FINAL_TYPE (SilktexApplication, silktex_application, ADW_TYPE_APPLICATI
     {
         (void)action;
         (void)parameter;
-        g_application_quit(G_APPLICATION(user_data));
+        /* Close the windows instead of g_application_quit(), so each one can ask
+         * about unsaved documents. The application exits with its last window. */
+        g_autoptr(GList) windows =
+            g_list_copy(gtk_application_get_windows(GTK_APPLICATION(user_data)));
+        for (GList *l = windows; l != NULL; l = l->next)
+            gtk_window_close(l->data);
     }
 
 static void action_about(GSimpleAction *action, GVariant *parameter, gpointer user_data)

@@ -25,14 +25,14 @@ template $SilktexWindow : Adw.ApplicationWindow {
       [start]
       Gtk.Button btn_new {
         icon-name: "document-new-symbolic";
-        tooltip-text: _("New");
+        tooltip-text: _("New Document");
         action-name: "win.new";
       }
 
       [start]
       Gtk.Button btn_open {
         icon-name: "document-open-symbolic";
-        tooltip-text: _("Open");
+        tooltip-text: _("Open File");
         action-name: "win.open";
       }
 
@@ -67,7 +67,7 @@ template $SilktexWindow : Adw.ApplicationWindow {
       Gtk.MenuButton btn_menu {
         icon-name: "open-menu-symbolic";
         menu-model: primary_menu;
-        tooltip-text: _("Main menu");
+        tooltip-text: _("Main Menu");
         primary: true;
       }
 
@@ -167,7 +167,7 @@ template $SilktexWindow : Adw.ApplicationWindow {
 
             Gtk.ToggleButton btn_log {
               icon-name: "utilities-terminal-symbolic";
-              tooltip-text: _("Show Compile Log");
+              tooltip-text: _("Compile Log");
               action-name: "win.toggle-log";
               styles ["flat"]
             }
@@ -224,43 +224,50 @@ template $SilktexWindow : Adw.ApplicationWindow {
 
         styles ["silktex-main-split"]
 
-        sidebar: Gtk.Box sidebar_box {
-          orientation: vertical;
-          // Same “view” base as the editor/scroll, so the outline column does
-          // not look like a different card colour than the main pane.
-          styles ["view", "silktex-sidebar-pane"]
+        // The split view gives a hidden outline only the space that is left over, which can be
+        // less than its content needs. Clip the content then instead of squeezing it.
+        sidebar: Gtk.ScrolledWindow {
+          hscrollbar-policy: external;
+          vscrollbar-policy: never;
 
-          Gtk.Box {
-            orientation: horizontal;
-            margin-start: 10;
-            margin-end: 10;
-            margin-top: 0;
-            margin-bottom: 2;
-            spacing: 6;
-
-            Gtk.Label sidebar_title {
-              label: _("Outline");
-              halign: start;
-              hexpand: true;
-
-              styles ["heading"]
-            }
-
-            Gtk.Button btn_refresh_structure {
-              icon-name: "view-refresh-symbolic";
-              tooltip-text: _("Refresh Outline");
-              action-name: "win.refresh-structure";
-
-              styles ["flat"]
-            }
-          }
-
-          Gtk.Separator {}
-
-          Gtk.Box structure_container {
+          child: Gtk.Box sidebar_box {
             orientation: vertical;
-            vexpand: true;
-          }
+            // Same “view” base as the editor/scroll, so the outline column does
+            // not look like a different card colour than the main pane.
+            styles ["view", "silktex-sidebar-pane"]
+
+            Gtk.Box {
+              orientation: horizontal;
+              margin-start: 10;
+              margin-end: 10;
+              margin-top: 0;
+              margin-bottom: 2;
+              spacing: 6;
+
+              Gtk.Label sidebar_title {
+                label: _("Outline");
+                halign: start;
+                hexpand: true;
+
+                styles ["heading"]
+              }
+
+              Gtk.Button btn_refresh_structure {
+                icon-name: "view-refresh-symbolic";
+                tooltip-text: _("Refresh Outline");
+                action-name: "win.refresh-structure";
+
+                styles ["flat"]
+              }
+            }
+
+            Gtk.Separator {}
+
+            Gtk.Box structure_container {
+              orientation: vertical;
+              vexpand: true;
+            }
+          };
         };
 
         content: Gtk.Paned editor_paned {
@@ -329,8 +336,8 @@ template $SilktexWindow : Adw.ApplicationWindow {
                     styles ["flat"]
                   }
                   Gtk.MenuButton btn_zoom_menu {
-                    icon-name: "document-properties-symbolic";
-                    tooltip-text: _("View Options");
+                    icon-name: "zoom-fit-best-symbolic";
+                    tooltip-text: _("Zoom and Page Layout");
                     menu-model: zoom_menu;
                     styles ["flat"]
                   }
@@ -482,7 +489,17 @@ menu format_menu {
 menu zoom_menu {
   section {
     item {
-      label: _("Reset Zoom");
+      label: _("Zoom _In");
+      action: "win.zoom-in";
+    }
+
+    item {
+      label: _("Zoom _Out");
+      action: "win.zoom-out";
+    }
+
+    item {
+      label: _("_Reset Zoom");
       action: "win.zoom-reset";
     }
   }
@@ -536,7 +553,7 @@ menu document_menu {
 
   section {
     item {
-      label: _("_Cleanup Build Files");
+      label: _("Clean _Up Build Files");
       action: "win.cleanup";
     }
 
@@ -546,24 +563,14 @@ menu document_menu {
     }
 
     item {
-      label: _("Show Compile _Log");
+      label: _("Compile _Log");
       action: "win.toggle-log";
     }
   }
 
   section {
     item {
-      label: _("Zoom _In");
-      action: "win.zoom-in";
-    }
-
-    item {
-      label: _("Zoom _Out");
-      action: "win.zoom-out";
-    }
-
-    item {
-      label: _("_Sync to Cursor");
+      label: _("Show Cursor in _Preview");
       action: "win.forward-sync";
     }
   }

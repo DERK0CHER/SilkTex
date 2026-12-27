@@ -123,6 +123,7 @@ static void action_show_recent(GSimpleAction *a, GVariant *p, gpointer ud)
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbarview), hb);
 
     GtkWidget *clear = gtk_button_new_with_label(_("Clear"));
+    gtk_widget_set_tooltip_text(clear, _("Clear Recent Files"));
     gtk_widget_add_css_class(clear, "flat");
     g_signal_connect(clear, "clicked", G_CALLBACK(on_recent_clear), dlg);
     adw_header_bar_pack_end(ADW_HEADER_BAR(hb), clear);
@@ -154,6 +155,8 @@ static void action_show_recent(GSimpleAction *a, GVariant *p, gpointer ud)
         if (!is_tex) continue;
 
         GtkWidget *row = adw_action_row_new();
+        /* File names are plain text: "a & b.tex" is not valid markup. */
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                       name ? name : gtk_recent_info_get_short_name(info));
         g_autofree char *path = g_filename_from_uri(uri, NULL, NULL);
@@ -446,7 +449,7 @@ void silktex_window_install_primary_menu(SilktexWindow *self)
     GtkWidget *theme = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_halign(theme, GTK_ALIGN_CENTER);
 
-    GtkWidget *follow = make_theme_toggle("follow", _("Follow System Theme"), self);
+    GtkWidget *follow = make_theme_toggle("follow", _("Follow System"), self);
     GtkWidget *light = make_theme_toggle("light", _("Light"), self);
     GtkWidget *dark = make_theme_toggle("dark", _("Dark"), self);
     gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(light), GTK_TOGGLE_BUTTON(follow));
@@ -477,10 +480,11 @@ void silktex_window_install_primary_menu(SilktexWindow *self)
                    make_primary_popover_button(_("_Preferences"), "emblem-system-symbolic",
                                                "win.preferences", self));
     gtk_box_append(GTK_BOX(box), make_primary_popover_button(
-                                     _("_Shortcuts"), "preferences-desktop-keyboard-symbolic",
+                                     _("_Keyboard Shortcuts"), "preferences-desktop-keyboard-symbolic",
                                      "win.shortcuts", self));
-    gtk_box_append(GTK_BOX(box), make_primary_popover_button(_("_Info"), "help-about-symbolic",
-                                                             "app.about", self));
+    gtk_box_append(GTK_BOX(box), make_primary_popover_button(_("_About SilkTex"),
+                                                             "help-about-symbolic", "app.about",
+                                                             self));
 
     gtk_menu_button_set_menu_model(self->btn_menu, NULL);
     gtk_menu_button_set_popover(self->btn_menu, popover);
